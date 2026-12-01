@@ -315,7 +315,7 @@ class WatcherService:
                         "on_sale": status["on_sale"],
                         "available_schedule_count": status.get("available_schedule_count"),
                         "show_marks": status.get("show_marks") or [],
-                        "poster": "",
+                        "poster": poster_url(movie.get("poster") or ""),
                     }
                 )
             try:
@@ -432,6 +432,8 @@ class WatcherService:
                 if not poster_path:
                     index_movie = self._movie_index().get(watch.movie_id) or {}
                     poster_path = index_movie.get("poster") or ""
+                if not poster_path:
+                    poster_path = watch.poster
                 watches.append(
                     {
                         "id": watch.id,
@@ -483,6 +485,7 @@ class WatcherService:
             if not movie_id:
                 raise ValueError("Choose a film first")
             movie_name = str(movie.get("name") or "").strip() or movie_id
+            movie_poster = str(movie.get("poster") or "").strip()
             cinemas = []
             for raw in payload.get("cinemas") or []:
                 if isinstance(raw, dict):
@@ -513,7 +516,7 @@ class WatcherService:
             )
             watch = {
                 "id": watch_id,
-                "movie": {"name": movie_name, "id": movie_id},
+                "movie": {"name": movie_name, "id": movie_id, "poster": movie_poster},
                 "cinemas": cinemas,
                 "notify_on": notify_on,
                 "format_filter": format_filter,

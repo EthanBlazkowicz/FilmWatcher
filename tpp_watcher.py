@@ -62,6 +62,7 @@ class Watch:
     time_before: str | None = None
     only_sellable: bool = True
     enabled: bool = True
+    poster: str = ""
 
     def fingerprint(self, date_window_days: int) -> str:
         payload = {
@@ -173,10 +174,11 @@ def load_config(path: str | Path) -> Config:
             raise ConfigError(f"watches[{index}] must be an object")
         movie_raw = item.get("movie")
         if isinstance(movie_raw, str):
-            movie_name, movie_id = movie_raw, ""
+            movie_name, movie_id, movie_poster = movie_raw, "", ""
         elif isinstance(movie_raw, dict):
             movie_name = str(movie_raw.get("name") or "")
             movie_id = str(movie_raw.get("id") or movie_raw.get("show_id") or "")
+            movie_poster = str(movie_raw.get("poster") or "")
         else:
             raise ConfigError(f"watches[{index}].movie must be a name or an object")
 
@@ -209,6 +211,7 @@ def load_config(path: str | Path) -> Config:
             time_before=item.get("time_before"),
             only_sellable=bool(item.get("only_sellable", True)),
             enabled=bool(item.get("enabled", True)),
+            poster=movie_poster,
         )
         if not watch.movie_name and not watch.movie_id:
             raise ConfigError(f"watches[{index}] needs movie.name or movie.id")

@@ -366,6 +366,7 @@ The array may be empty. The watcher idles quietly until you add a watch, and you
 - `id`: any stable name. Changing it starts a new baseline.
 - `movie.name`: exact title, or a distinctive substring.
 - `movie.id`: TaoPiaoPiao `showId` / `showid`. Strongly recommended; it avoids title ambiguity between a film and a similarly named sequel.
+- `movie.poster`: optional cached poster URL, filled automatically when you add a watch from the **即将上映** tab. It lets the card show a poster before the first scan. Leave it out if you are editing the config by hand.
 - `cinemas`: list of `{id, name}`. Empty list means “watch at city level”.
   - For **new screening** alerts, put the cinemas you care about here.
   - For **on-sale** alerts, an empty list is fine; the watcher only needs the city movie list.

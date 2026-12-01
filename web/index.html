@@ -888,7 +888,9 @@ function renderUpcomingRow(film) {
 /* ---------------------------------------------------------------- watch form */
 function openWatchForm(watch = null, prefillFilm = null) {
   state.editing = watch ? JSON.parse(JSON.stringify(watch)) : null;
-  state.selectedMovie = watch ? { id: watch.movie.id, name: watch.movie.name } : null;
+  state.selectedMovie = watch
+    ? { id: watch.movie.id, name: watch.movie.name, poster: watch.poster || "" }
+    : null;
   state.selectedCinemas = watch ? (watch.cinemas || []).map((c) => ({ id: c.id, name: c.name })) : [];
   state.formatSet = new Set(watch ? (watch.format_filter || []) : []);
 
@@ -907,7 +909,11 @@ function openWatchForm(watch = null, prefillFilm = null) {
   $("#formatExtra").value = extra.join(", ");
 
   if (prefillFilm) {
-    state.selectedMovie = { id: prefillFilm.id, name: prefillFilm.name };
+    state.selectedMovie = {
+      id: prefillFilm.id,
+      name: prefillFilm.name,
+      poster: prefillFilm.poster || "",
+    };
     const onSale = prefillFilm.on_sale === true;
     $("#notifyOnSale").checked = !onSale;
     $("#notifyNew").checked = onSale;
@@ -988,7 +994,7 @@ const searchMovies = debounce(async (query) => {
     const box = $("#movieResults");
     box.innerHTML = results.length
       ? results.map((film) => `
-        <div class="result" data-movie-id="${esc(film.id)}" data-movie-name="${esc(film.name)}">
+        <div class="result" data-movie-id="${esc(film.id)}" data-movie-name="${esc(film.name)}" data-movie-poster="${esc(film.poster || "")}">
           <div>
             <div class="name">${esc(film.name)}</div>
             <div class="sub">ID ${esc(film.id)}${film.release_date ? ` · ${esc(film.release_date)}` : ""}${film.on_sale === true ? " · 已开售" : ""}</div>
@@ -999,7 +1005,11 @@ const searchMovies = debounce(async (query) => {
     box.classList.remove("hidden");
     box.querySelectorAll("[data-movie-id]").forEach((row) => {
       row.addEventListener("click", () => {
-        state.selectedMovie = { id: row.dataset.movieId, name: row.dataset.movieName };
+        state.selectedMovie = {
+          id: row.dataset.movieId,
+          name: row.dataset.movieName,
+          poster: row.dataset.moviePoster || "",
+        };
         renderSelectedMovie();
         box.classList.add("hidden");
         $("#movieSearch").value = "";
