@@ -39,6 +39,8 @@ Like the mobile TaoPiaoPiao page, the main navigation is just two tabs:
 
 Settings and logs live behind the ⚙ and ☰ buttons in the header.
 
+Scans are aligned to wall-clock slots: with the default `interval_seconds: 1800`, they run at `00:00`, `00:30`, `01:00`… rather than 30 minutes after startup.
+
 The web server runs the watcher in a background thread, so one process does both. The old headless command (`tpp_watcher.py run`) still works.
 
 > **Security:** the UI can edit watches and send test pushes. By default `web.password` is empty, which is fine on a trusted LAN. Set `web.password` in `config.json` before exposing port 8787 beyond your LAN. Do not publish 8787 to the internet.
@@ -146,10 +148,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends tzdata \
      --config /app/config.json check
    ```
 
-The compose file mounts:
+The compose file mounts the project directory at `/app`:
 
-- `./config.json` → `/app/config.json` (read-only)
-- `./data` → `/app/data` (state file; persisted across restarts)
+- `./` → `/app` (code + `config.json` + `data/state.json`)
+
+This lets the web UI edit `config.json` and persist `data/state.json` across restarts. The image itself still excludes your config, state, and screenshots via `.dockerignore`.
 
 The web UI is at `http://<router-ip>:8787/`. Changes made in the UI (watches, city, interval, PushPlus token) are written to `config.json` and reloaded automatically. Only `web.host` / `web.port` / `web.password` changes need a container restart:
 
@@ -321,8 +324,9 @@ Start with **PushPlus**. If you prefer a native iPhone notification, use **Bark*
 {
   "city": {"name": "上海", "code": "310100", "lat": 31.2304, "lng": 121.4737},
   "state_file": "data/state.json",
-  "interval_seconds": 180,
-  "jitter_seconds": 30,
+  "interval_seconds": 1800,
+  "jitter_seconds": 0,
+  "align_to_clock": true,
   "date_window_days": 60,
   "platform": 2,
   "timezone": "Asia/Shanghai",
@@ -373,8 +377,9 @@ Start with **PushPlus**. If you prefer a native iPhone notification, use **Bark*
 
 ### Global settings
 
-- `interval_seconds`: default 180, minimum 60. Do not hammer the gateway.
-- `jitter_seconds`: random extra delay each cycle.
+- `interval_seconds`: default 1800 (30 minutes), minimum 60. 30 minutes is a safe default; do not hammer the gateway.
+- `jitter_seconds`: random extra delay each cycle; ignored when `align_to_clock` is true.
+- `align_to_clock`: default `true`. Scans at local wall-clock slots (`00:00`, `00:30`, `01:00`…) instead of “30 minutes after the previous scan”. Set to `false` to use `interval_seconds + jitter_seconds` after each cycle.
 - `date_window_days`: ignore schedules further out than this (default 60).
 - `platform`: TaoPiaoPiao H5 platform id; default `2`.
 - `timezone`: default `Asia/Shanghai`.
@@ -467,7 +472,7 @@ Set `movie.id` explicitly. The city list is limited to movies TaoPiaoPiao curren
 
 ### `FAIL_SYS_TRAFFIC_LIMIT` / `RGV587`
 
-You are being rate-limited or flagged by the gateway. The watcher backs off automatically. Do not lower `interval_seconds` below 60; 180–300 seconds is a sensible range. Avoid running many instances against the same IP.
+You are being rate-limited or flagged by the gateway. The watcher backs off automatically. Do not lower `interval_seconds` below 60; the default 30 minutes is a safe setting. Avoid running many instances against the same IP.
 
 ### Push not received
 

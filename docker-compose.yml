@@ -10,7 +10,6 @@ services:
     ports:
       - "8787:8787"
     volumes:
-      # Copy config.example.json to config.json first.
-      - ./config.json:/app/config.json:ro
-      - ./data:/app/data
+      # Mount the project so the web UI can edit config.json and persist state.
+      - ./:/app
     command: ["python", "-u", "web_server.py", "--config", "/app/config.json"]

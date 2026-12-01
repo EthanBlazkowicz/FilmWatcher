@@ -7,8 +7,8 @@
     "lng": 121.4737
   },
   "state_file": "data/state.json",
-  "interval_seconds": 180,
-  "jitter_seconds": 30,
+  "interval_seconds": 1800,
+  "jitter_seconds": 0,
   "date_window_days": 60,
   "platform": 2,
   "timezone": "Asia/Shanghai",
@@ -32,8 +32,12 @@
           "name": "示例 IMAX 影院"
         }
       ],
-      "notify_on": ["new_screening"],
-      "format_filter": ["IMAX"],
+      "notify_on": [
+        "new_screening"
+      ],
+      "format_filter": [
+        "IMAX"
+      ],
       "only_sellable": true,
       "enabled": true
     },
@@ -44,7 +48,9 @@
         "id": "123457"
       },
       "cinemas": [],
-      "notify_on": ["movie_on_sale"],
+      "notify_on": [
+        "movie_on_sale"
+      ],
       "enabled": true
     }
   ],
@@ -57,7 +63,9 @@
       {
         "type": "wxpusher",
         "app_token": "PASTE_WXPUSHER_APP_TOKEN_HERE",
-        "uids": ["PASTE_WXPUSHER_UID_HERE"],
+        "uids": [
+          "PASTE_WXPUSHER_UID_HERE"
+        ],
         "enabled": false
       },
       {
@@ -66,5 +74,6 @@
         "enabled": false
       }
     ]
-  }
+  },
+  "align_to_clock": true
 }

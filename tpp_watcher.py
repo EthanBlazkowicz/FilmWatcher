@@ -93,8 +93,9 @@ class Config:
     watches: list[Watch]
     providers: list[dict[str, Any]]
     state_file: Path
-    interval_seconds: int = 180
-    jitter_seconds: int = 30
+    interval_seconds: int = 1800
+    jitter_seconds: int = 0
+    align_to_clock: bool = True
     date_window_days: int = 60
     platform: int = 2
     timezone: str = "Asia/Shanghai"
@@ -127,6 +128,14 @@ def _as_list(value: Any) -> list[Any]:
 
 def _string_list(value: Any) -> list[str]:
     return [str(x) for x in _as_list(value) if str(x).strip()]
+
+
+def _truthy(value: Any, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() not in ("", "0", "false", "no", "off")
 
 
 def load_config(path: str | Path) -> Config:
@@ -219,7 +228,7 @@ def load_config(path: str | Path) -> Config:
         if not provider.get("type"):
             raise ConfigError("every notify provider needs a type")
 
-    interval = int(raw.get("interval_seconds", 180))
+    interval = int(raw.get("interval_seconds", 1800))
     if interval < MIN_INTERVAL_SECONDS:
         raise ConfigError(
             f"interval_seconds must be >= {MIN_INTERVAL_SECONDS}; "
@@ -240,7 +249,8 @@ def load_config(path: str | Path) -> Config:
         providers=providers,
         state_file=state_file,
         interval_seconds=interval,
-        jitter_seconds=max(0, int(raw.get("jitter_seconds", 30))),
+        jitter_seconds=max(0, int(raw.get("jitter_seconds", 0))),
+        align_to_clock=_truthy(raw.get("align_to_clock"), True),
         date_window_days=max(1, int(raw.get("date_window_days", 60))),
         platform=int(raw.get("platform", 2)),
         timezone=str(raw.get("timezone", "Asia/Shanghai")),
@@ -287,6 +297,31 @@ def timezone_for(name: str):
 
 def now_for(config: Config) -> datetime:
     return datetime.now(timezone_for(config.timezone))
+
+
+def seconds_until_next_slot(config: Config, now: datetime | None = None) -> float:
+    """Seconds until the next wall-clock slot (e.g. 00:00, 00:30).
+
+    In aligned mode the delay is measured from local midnight, so a 1800-second
+    interval always lands on :00 and :30 regardless of when the process started.
+    jitter_seconds is intentionally ignored in aligned mode.
+    """
+    interval = max(MIN_INTERVAL_SECONDS, config.interval_seconds)
+    if not config.align_to_clock:
+        return interval + random.uniform(0, max(0, config.jitter_seconds))
+
+    current = now or now_for(config)
+    seconds_today = (
+        current.hour * 3600
+        + current.minute * 60
+        + current.second
+        + current.microsecond / 1_000_000
+    )
+    remainder = seconds_today % interval
+    delay = interval - remainder
+    if delay < 1:
+        delay += interval
+    return delay
 
 
 def parse_show_time(value: str, config: Config) -> datetime | None:
@@ -1021,7 +1056,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             delay = 300 + random.uniform(0, 60)
             LOG.warning("Backing off for %.0fs after a rate-limit response", delay)
         else:
-            delay = config.interval_seconds + random.uniform(0, config.jitter_seconds)
+            delay = seconds_until_next_slot(config)
+        next_at = now_for(config) + timedelta(seconds=delay)
+        LOG.info("Next scan at %s", next_at.strftime("%Y-%m-%d %H:%M:%S"))
 
         slept = 0.0
         while slept < delay and not stop:

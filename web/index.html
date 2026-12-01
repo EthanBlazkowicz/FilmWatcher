@@ -387,9 +387,10 @@
           <label>经度<input id="setLng" type="number" step="0.0001"></label>
         </div>
         <div class="row">
-          <label>轮询间隔（秒，≥60）<input id="setInterval" type="number" min="60"></label>
-          <label>随机抖动（秒）<input id="setJitter" type="number" min="0"></label>
+          <label>轮询间隔（秒，1800 = 30 分钟）<input id="setInterval" type="number" min="60"></label>
+          <label>随机抖动（仅非整点模式）<input id="setJitter" type="number" min="0"></label>
         </div>
+        <p class="hint">默认按整点/半点执行：00:00、00:30、01:00…；扫描本身耗时不会把后续时间往后推。</p>
         <label>排期范围（天）<input id="setWindow" type="number" min="1"></label>
         <button id="saveSettings" class="btn primary">保存设置</button>
       </div>
@@ -521,6 +522,13 @@ function fmtTime(iso) {
   return d.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 
+function intervalLabel(seconds) {
+  const value = Number(seconds) || 0;
+  if (value > 0 && value % 3600 === 0) return `${value / 3600} 小时`;
+  if (value > 0 && value % 60 === 0) return `${value / 60} 分钟`;
+  return `${value} 秒`;
+}
+
 function safePoster(url) {
   if (typeof url !== "string") return "";
   if (url.startsWith("https://img.alicdn.com/") || url.startsWith("https://gw.alicdn.com/")) {
@@ -650,10 +658,11 @@ function renderStatus() {
     $("#statusText").textContent = "运行中";
   }
   const city = data.city && (data.city.name || data.city.code) || "?";
-  $("#subtitle").textContent = `${city} · ${data.watches.length} 个监控 · 上次扫描 ${fmtTime(data.last_cycle_at)}`;
+  const next = data.next_cycle_at ? ` · 下次 ${fmtTime(data.next_cycle_at)}` : "";
+  $("#subtitle").textContent = `${city} · ${data.watches.length} 个监控 · 上次扫描 ${fmtTime(data.last_cycle_at)}${next}`;
   $("#watchSummary").textContent = data.last_error
     ? `上次扫描异常：${data.last_error}`
-    : `上次扫描 ${fmtTime(data.last_cycle_at)} · 每 ${data.interval_seconds} 秒检查一次`;
+    : `上次扫描 ${fmtTime(data.last_cycle_at)}${next} · 每 ${intervalLabel(data.interval_seconds)}检查一次`;
 }
 
 function renderWatchesMeta() {

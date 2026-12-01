@@ -24,6 +24,7 @@ import threading
 import time
 import traceback
 from collections import deque
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,7 @@ from tpp_watcher import (
     now_for,
     save_state,
     schedule_line,
+    seconds_until_next_slot,
 )
 
 LOG = logging.getLogger("tpp-web")
@@ -96,6 +98,7 @@ class WatcherService:
         self.state = load_state(self.config.state_file)
         self.thread: threading.Thread | None = None
         self.last_cycle_at = ""
+        self.next_cycle_at = ""
         self.last_cycle_ok: bool | None = None
         self.last_error = ""
         self.last_events: list[dict[str, Any]] = []
@@ -120,10 +123,13 @@ class WatcherService:
             result = self.scan()
             if result.get("traffic"):
                 delay = 300 + random.uniform(0, 60)
+                LOG.warning("Backing off for %.0fs after a rate-limit response", delay)
             else:
-                delay = self.config.interval_seconds + random.uniform(
-                    0, self.config.jitter_seconds
-                )
+                delay = seconds_until_next_slot(self.config)
+            self.next_cycle_at = (
+                now_for(self.config) + timedelta(seconds=delay)
+            ).isoformat()
+            LOG.info("Next scan at %s", self.next_cycle_at)
             if self.stop_event.wait(delay):
                 break
 
@@ -461,6 +467,7 @@ class WatcherService:
                 },
                 "interval_seconds": self.config.interval_seconds,
                 "last_cycle_at": self.last_cycle_at,
+                "next_cycle_at": self.next_cycle_at,
                 "last_cycle_ok": self.last_cycle_ok,
                 "last_error": self.last_error,
                 "last_events": self.last_events,

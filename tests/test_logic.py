@@ -13,6 +13,7 @@ from tpp_watcher import (
     extract_schedules,
     movie_status,
     resolve_movie,
+    seconds_until_next_slot,
 )
 
 
@@ -207,6 +208,25 @@ class EvaluateTests(unittest.TestCase):
         )
         self.assertEqual(events, [])
         self.assertEqual(new_state["cinemas"]["99999"]["schedule_ids"], ["new"])
+
+
+class ScheduleTests(unittest.TestCase):
+    def test_aligned_to_30_minute_clock_slots(self):
+        config = make_config([Watch("w", "测试影片", "123456")])
+        config.interval_seconds = 1800
+        config.align_to_clock = True
+        at_0141 = datetime(2026, 12, 2, 1, 41, 0, tzinfo=timezone(timedelta(hours=8)))
+        at_0200 = datetime(2026, 12, 2, 2, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+        self.assertAlmostEqual(seconds_until_next_slot(config, at_0141), 1140, delta=0.01)
+        self.assertAlmostEqual(seconds_until_next_slot(config, at_0200), 1800, delta=0.01)
+
+    def test_non_aligned_uses_interval(self):
+        config = make_config([Watch("w", "测试影片", "123456")])
+        config.interval_seconds = 1800
+        config.jitter_seconds = 0
+        config.align_to_clock = False
+        at_0141 = datetime(2026, 12, 2, 1, 41, 0, tzinfo=timezone(timedelta(hours=8)))
+        self.assertAlmostEqual(seconds_until_next_slot(config, at_0141), 1800, delta=0.01)
 
 
 class NotificationTests(unittest.TestCase):
