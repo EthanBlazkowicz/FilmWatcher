@@ -1,0 +1,16 @@
+services:
+  tpp-watcher:
+    build: .
+    image: tpp-watcher:latest
+    container_name: tpp-watcher
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      PYTHONUNBUFFERED: "1"
+    ports:
+      - "8787:8787"
+    volumes:
+      # Copy config.example.json to config.json first.
+      - ./config.json:/app/config.json:ro
+      - ./data:/app/data
+    command: ["python", "-u", "web_server.py", "--config", "/app/config.json"]

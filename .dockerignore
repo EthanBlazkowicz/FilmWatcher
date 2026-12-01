@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+.git/
+.gitignore
+data/
+config.json
+config.test.json
+config.webhook.json
+tests/
+docs/
+README.md

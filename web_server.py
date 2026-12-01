@@ -1,0 +1,915 @@
+#!/usr/bin/env python3
+"""Local web UI for the TaoPiaoPiao watcher.
+
+Runs the watcher in a background thread and exposes a small JSON API plus a
+single-page UI. No third-party web framework is used.
+
+Start with:
+    python web_server.py --config config.json
+
+Then open http://<machine>:8787/
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import logging
+import os
+import random
+import re
+import signal
+import threading
+import time
+import traceback
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from notifier import send_all
+from tpp_api import TppClient, TppError, TppTrafficError
+from tpp_mobile import MobileUpcomingError, fetch_mobile_upcoming, poster_url
+from tpp_showlist import (
+    ShowlistError,
+    fetch_showlist,
+    filter_upcoming,
+    high_quality_poster,
+)
+from tpp_watcher import (
+    VALID_NOTIFY_ON,
+    Config,
+    ConfigError,
+    Event,
+    _run_cycle,
+    build_movie_index,
+    build_test_notification,
+    extract_schedules,
+    format_counts,
+    load_config,
+    load_state,
+    movie_status,
+    now_for,
+    save_state,
+    schedule_line,
+)
+
+LOG = logging.getLogger("tpp-web")
+WEB_DIR = Path(__file__).with_name("web")
+INDEX_HTML = WEB_DIR / "index.html"
+TIME_RE = re.compile(r"^\d{2}:\d{2}$")
+
+
+def _iso_now(config: Config) -> str:
+    return now_for(config).isoformat()
+
+
+def _bool(value: Any, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+class _LogBuffer(logging.Handler):
+    def __init__(self, buffer: deque[str]) -> None:
+        super().__init__()
+        self.buffer = buffer
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self.buffer.append(self.format(record))
+        except Exception:  # noqa: BLE001 - logging must never break the app
+            pass
+
+
+class WatcherService:
+    def __init__(self, config_path: str | Path) -> None:
+        self.config_path = Path(config_path)
+        self.lock = threading.RLock()
+        self.stop_event = threading.Event()
+        self.config = load_config(self.config_path)
+        self.client = TppClient(platform=self.config.platform)
+        self.state = load_state(self.config.state_file)
+        self.thread: threading.Thread | None = None
+        self.last_cycle_at = ""
+        self.last_cycle_ok: bool | None = None
+        self.last_error = ""
+        self.last_events: list[dict[str, Any]] = []
+        self.logs: deque[str] = deque(maxlen=300)
+        self._index_cache: tuple[float, dict[str, dict[str, Any]]] | None = None
+        self._upcoming_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._mobile_upcoming_cache: dict[tuple[str, int], tuple[float, list[dict[str, Any]]]] = {}
+        self._cinema_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        handler = _LogBuffer(self.logs)
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%H:%M:%S")
+        )
+        logging.getLogger().addHandler(handler)
+
+    # ------------------------------------------------------------------ lifecycle
+    def start(self) -> None:
+        self.thread = threading.Thread(target=self._loop, name="tpp-watcher", daemon=True)
+        self.thread.start()
+
+    def _loop(self) -> None:
+        while not self.stop_event.is_set():
+            result = self.scan()
+            if result.get("traffic"):
+                delay = 300 + random.uniform(0, 60)
+            else:
+                delay = self.config.interval_seconds + random.uniform(
+                    0, self.config.jitter_seconds
+                )
+            if self.stop_event.wait(delay):
+                break
+
+    def reload(self) -> None:
+        with self.lock:
+            self.config = load_config(self.config_path)
+            self.client = TppClient(platform=self.config.platform)
+            self.state = load_state(self.config.state_file)
+            self._index_cache = None
+            self._upcoming_cache = None
+            self._mobile_upcoming_cache.clear()
+            self._cinema_cache.clear()
+
+    # ------------------------------------------------------------------ file I/O
+    def _read_raw(self) -> dict[str, Any]:
+        try:
+            raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ConfigError(f"config.json is not valid JSON: {exc}") from exc
+        if not isinstance(raw, dict):
+            raise ConfigError("config.json must contain a JSON object")
+        return raw
+
+    def _write_raw(self, raw: dict[str, Any]) -> None:
+        temp = self.config_path.with_name(self.config_path.name + ".tmp")
+        try:
+            temp.write_text(
+                json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            load_config(temp)  # validate before replacing the live config
+            os.replace(temp, self.config_path)
+        finally:
+            if temp.exists():
+                try:
+                    temp.unlink()
+                except OSError:
+                    pass
+
+    # ------------------------------------------------------------------ scanning
+    def scan(self, no_notify: bool = False) -> dict[str, Any]:
+        with self.lock:
+            now = now_for(self.config)
+            self.last_events = []
+            try:
+                traffic, changed, events = _run_cycle(
+                    self.config, self.client, self.state, now, no_notify
+                )
+                if changed:
+                    save_state(self.config.state_file, self.state)
+                self.last_cycle_at = now.isoformat()
+                self.last_cycle_ok = not traffic
+                self.last_error = "" if not traffic else "rate limited by TaoPiaoPiao"
+                self.last_events = [self._event_summary(event) for event in events]
+                return {
+                    "ok": not traffic,
+                    "traffic": traffic,
+                    "changed": changed,
+                    "events": self.last_events,
+                }
+            except Exception as exc:  # noqa: BLE001 - the UI should still load
+                self.last_cycle_at = now.isoformat()
+                self.last_cycle_ok = False
+                self.last_error = str(exc)
+                LOG.error("Cycle failed:\n%s", traceback.format_exc())
+                return {"ok": False, "traffic": False, "changed": False, "error": str(exc)}
+
+    def scan_now(self) -> dict[str, Any]:
+        return self.scan(no_notify=False)
+
+    @staticmethod
+    def _event_summary(event: Event) -> dict[str, Any]:
+        return {
+            "watch_id": event.watch.id,
+            "kind": event.kind,
+            "movie": event.movie.get("showName") or event.watch.movie_name,
+            "movie_id": str(event.movie.get("id") or event.watch.movie_id),
+            "cinema": event.cinema.name if event.cinema else "",
+            "cinema_id": event.cinema.id if event.cinema else "",
+            "count": len(event.schedules),
+        }
+
+    # ------------------------------------------------------------------ queries
+    def _movie_index(self) -> dict[str, dict[str, Any]]:
+        now = time.monotonic()
+        if self._index_cache and now - self._index_cache[0] < 600:
+            return self._index_cache[1]
+        try:
+            index = build_movie_index(self.client, self.config.city.code)
+        except (TppError, TppTrafficError) as exc:
+            LOG.warning("Could not load the city movie index: %s", exc)
+            index = {}
+        self._index_cache = (now, index)
+        return index
+
+    def _upcoming(self) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        if self._upcoming_cache and now - self._upcoming_cache[0] < 600:
+            return self._upcoming_cache[1]
+        films = fetch_showlist(self.config.city.code)
+        self._upcoming_cache = (now, films)
+        return films
+
+    def upcoming(self, days: int = 30) -> list[dict[str, Any]]:
+        with self.lock:
+            key = (self.config.city.code, days)
+            cached = self._mobile_upcoming_cache.get(key)
+            if cached and time.monotonic() - cached[0] < 600:
+                return cached[1]
+
+            films: list[dict[str, Any]] = []
+            try:
+                films = fetch_mobile_upcoming(self.client, self.config.city.code, days)
+            except (MobileUpcomingError, TppTrafficError) as exc:
+                LOG.warning("Mobile upcoming list failed (%s); using PC show list", exc)
+
+            if not films:
+                fallback = filter_upcoming(self._upcoming(), days=days)
+                index = self._movie_index()
+                for film in fallback:
+                    item = dict(film)
+                    movie = index.get(str(film.get("id")))
+                    if movie:
+                        status = movie_status(movie)
+                        item.update(
+                            {
+                                "on_sale": status["on_sale"],
+                                "available_schedule_count": status.get(
+                                    "available_schedule_count"
+                                ),
+                                "available_cinema_count": status.get(
+                                    "available_cinema_count"
+                                ),
+                                "show_marks": status.get("show_marks") or [],
+                                "open_time": status.get("open_time") or "",
+                            }
+                        )
+                    else:
+                        item.update(
+                            {
+                                "on_sale": None,
+                                "available_schedule_count": None,
+                                "available_cinema_count": None,
+                                "show_marks": [],
+                                "open_time": "",
+                            }
+                        )
+                    item["poster"] = high_quality_poster(item.get("poster", ""))
+                    item["want_count"] = None
+                    item["remark"] = ""
+                    item["notify_default"] = (
+                        "new_screening" if item.get("on_sale") else "movie_on_sale"
+                    )
+                    films.append(item)
+
+            films.sort(
+                key=lambda item: (
+                    item.get("release_date") or "",
+                    -(item.get("want_count") or 0),
+                    item.get("name") or "",
+                )
+            )
+            self._mobile_upcoming_cache[key] = (time.monotonic(), films)
+            return films
+
+    def search_movies(self, query: str = "") -> list[dict[str, Any]]:
+        with self.lock:
+            needle = (query or "").strip().lower()
+            index = self._movie_index()
+            results: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for movie in index.values():
+                name = str(movie.get("showName") or "")
+                if needle and needle not in name.lower():
+                    continue
+                status = movie_status(movie)
+                seen.add(status["id"])
+                results.append(
+                    {
+                        "id": status["id"],
+                        "name": status["name"],
+                        "release_date": (status.get("open_time") or "")[:10],
+                        "open_time": status.get("open_time") or "",
+                        "on_sale": status["on_sale"],
+                        "available_schedule_count": status.get("available_schedule_count"),
+                        "show_marks": status.get("show_marks") or [],
+                        "poster": "",
+                    }
+                )
+            try:
+                for film in self._upcoming():
+                    if film["id"] in seen:
+                        continue
+                    if needle and needle not in film["name"].lower():
+                        continue
+                    results.append(
+                        {
+                            "id": film["id"],
+                            "name": film["name"],
+                            "release_date": film["release_date"],
+                            "open_time": film["release_text"],
+                            "on_sale": None,
+                            "available_schedule_count": None,
+                            "show_marks": [],
+                            "poster": film.get("poster", ""),
+                        }
+                    )
+            except ShowlistError as exc:
+                LOG.warning("Could not add show-list results to movie search: %s", exc)
+            results.sort(key=lambda item: (item.get("release_date") or "", item["name"]))
+            return results[:40]
+
+    def search_cinemas(self, query: str = "") -> list[dict[str, Any]]:
+        with self.lock:
+            needle = (query or "").strip()
+            if not needle:
+                return []
+            city = self.config.city
+            cinemas = self.client.search_cinemas(
+                city.code, needle, city.latitude, city.longitude
+            )
+            if not cinemas:
+                nearby = self.client.get_cinema_list(
+                    city.code, city.latitude, city.longitude, page_size=50
+                )
+                lowered = needle.lower()
+                cinemas = [
+                    cinema for cinema in nearby
+                    if lowered in str(cinema.get("cinemaName") or "").lower()
+                ]
+            return [
+                {
+                    "id": str(cinema.get("cinemaId") or ""),
+                    "name": cinema.get("cinemaName") or "",
+                    "address": cinema.get("address") or "",
+                    "distance": cinema.get("distance"),
+                    "schedule_count": cinema.get("scheduleCount"),
+                }
+                for cinema in cinemas[:30]
+                if cinema.get("cinemaId")
+            ]
+
+    # ------------------------------------------------------------------ config
+    def config_summary(self) -> dict[str, Any]:
+        with self.lock:
+            pushplus = next(
+                (p for p in self.config.providers if p.get("type") == "pushplus"), None
+            )
+            providers = []
+            for provider in self.config.providers:
+                providers.append(
+                    {
+                        "type": provider.get("type"),
+                        "enabled": provider.get("enabled", True) is not False,
+                        "token_set": bool(provider.get("token")),
+                        "app_token_set": bool(
+                            provider.get("app_token") or provider.get("appToken")
+                        ),
+                        "sendkey_set": bool(provider.get("sendkey")),
+                        "uids_set": bool(provider.get("uids")),
+                    }
+                )
+            return {
+                "ok": True,
+                "city": {
+                    "name": self.config.city.name,
+                    "code": self.config.city.code,
+                    "lat": self.config.city.latitude,
+                    "lng": self.config.city.longitude,
+                },
+                "interval_seconds": self.config.interval_seconds,
+                "jitter_seconds": self.config.jitter_seconds,
+                "date_window_days": self.config.date_window_days,
+                "pushplus_token_set": bool(pushplus and pushplus.get("token")),
+                "providers": providers,
+                "web": {
+                    "username": self.config.web_username,
+                    "password_set": bool(self.config.web_password),
+                },
+            }
+
+    def status(self) -> dict[str, Any]:
+        with self.lock:
+            watches = []
+            for watch in self.config.watches:
+                state_watch = self.state["watches"].get(watch.id) or {}
+                movie_status_value = state_watch.get("movie_status") or {}
+                cinema_state = state_watch.get("cinemas") or {}
+                cinemas = []
+                for cinema in watch.cinemas:
+                    cinemas.append(
+                        {
+                            "id": cinema.id,
+                            "name": cinema.name,
+                            "schedule_count": len(
+                                (cinema_state.get(cinema.id) or {}).get("schedule_ids") or []
+                            ),
+                        }
+                    )
+                poster_path = movie_status_value.get("poster") or ""
+                if not poster_path:
+                    index_movie = self._movie_index().get(watch.movie_id) or {}
+                    poster_path = index_movie.get("poster") or ""
+                watches.append(
+                    {
+                        "id": watch.id,
+                        "movie": {"name": watch.movie_name, "id": watch.movie_id},
+                        "poster": poster_url(poster_path),
+                        "cinemas": cinemas,
+                        "notify_on": sorted(watch.notify_on),
+                        "format_filter": watch.format_filter,
+                        "time_after": watch.time_after,
+                        "time_before": watch.time_before,
+                        "only_sellable": watch.only_sellable,
+                        "enabled": watch.enabled,
+                        "state": {
+                            "on_sale": movie_status_value.get("on_sale"),
+                            "available_schedule_count": movie_status_value.get(
+                                "available_schedule_count"
+                            ),
+                            "available_cinema_count": movie_status_value.get(
+                                "available_cinema_count"
+                            ),
+                            "open_time": movie_status_value.get("open_time") or "",
+                            "show_marks": movie_status_value.get("show_marks") or [],
+                            "last_check": state_watch.get("last_check") or "",
+                        },
+                    }
+                )
+            return {
+                "ok": True,
+                "running": bool(self.thread and self.thread.is_alive()),
+                "city": {
+                    "name": self.config.city.name,
+                    "code": self.config.city.code,
+                },
+                "interval_seconds": self.config.interval_seconds,
+                "last_cycle_at": self.last_cycle_at,
+                "last_cycle_ok": self.last_cycle_ok,
+                "last_error": self.last_error,
+                "last_events": self.last_events,
+                "watches": watches,
+                "logs": list(self.logs)[-100:],
+                "now": _iso_now(self.config),
+            }
+
+    def save_watch(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self.lock:
+            movie = payload.get("movie") or {}
+            movie_id = str(movie.get("id") or "").strip()
+            if not movie_id:
+                raise ValueError("Choose a film first")
+            movie_name = str(movie.get("name") or "").strip() or movie_id
+            cinemas = []
+            for raw in payload.get("cinemas") or []:
+                if isinstance(raw, dict):
+                    cinema_id = str(raw.get("id") or "").strip()
+                    cinema_name = str(raw.get("name") or "").strip()
+                else:
+                    cinema_id = str(raw).strip()
+                    cinema_name = ""
+                if cinema_id:
+                    cinemas.append({"id": cinema_id, "name": cinema_name})
+            notify_on = [
+                str(item) for item in payload.get("notify_on") or []
+                if str(item) in VALID_NOTIFY_ON
+            ]
+            if not notify_on:
+                raise ValueError("Choose at least one trigger")
+            format_filter = [
+                str(item).strip() for item in payload.get("format_filter") or []
+                if str(item).strip()
+            ]
+            time_after = str(payload.get("time_after") or "").strip() or None
+            time_before = str(payload.get("time_before") or "").strip() or None
+            for value in (time_after, time_before):
+                if value and not TIME_RE.match(value):
+                    raise ValueError("Time filters must look like 19:00")
+            watch_id = str(payload.get("id") or "").strip() or (
+                f"watch-{movie_id}-{int(time.time())}"
+            )
+            watch = {
+                "id": watch_id,
+                "movie": {"name": movie_name, "id": movie_id},
+                "cinemas": cinemas,
+                "notify_on": notify_on,
+                "format_filter": format_filter,
+                "time_after": time_after,
+                "time_before": time_before,
+                "only_sellable": _bool(payload.get("only_sellable"), True),
+                "enabled": _bool(payload.get("enabled"), True),
+            }
+            raw = self._read_raw()
+            raw["watches"] = [
+                item for item in raw.get("watches") or []
+                if str(item.get("id")) != watch_id
+            ]
+            raw["watches"].append(watch)
+            self._write_raw(raw)
+            self.reload()
+            return watch
+
+    def delete_watch(self, watch_id: str) -> None:
+        with self.lock:
+            raw = self._read_raw()
+            raw["watches"] = [
+                item for item in raw.get("watches") or []
+                if str(item.get("id")) != watch_id
+            ]
+            self._write_raw(raw)
+            self.reload()
+            self.state["watches"].pop(watch_id, None)
+            save_state(self.config.state_file, self.state)
+
+    def toggle_watch(self, watch_id: str, enabled: bool) -> None:
+        with self.lock:
+            raw = self._read_raw()
+            found = False
+            for item in raw.get("watches") or []:
+                if str(item.get("id")) == watch_id:
+                    item["enabled"] = bool(enabled)
+                    found = True
+                    break
+            if not found:
+                raise ValueError("Watch not found")
+            self._write_raw(raw)
+            self.reload()
+
+    def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self.lock:
+            raw = self._read_raw()
+            city = payload.get("city")
+            if isinstance(city, dict):
+                old_city = raw.get("city") if isinstance(raw.get("city"), dict) else {}
+                raw["city"] = {
+                    "name": str(city.get("name") or old_city.get("name") or ""),
+                    "code": str(city.get("code") or old_city.get("code") or ""),
+                    "lat": float(city.get("lat") or old_city.get("lat") or 0),
+                    "lng": float(city.get("lng") or old_city.get("lng") or 0),
+                }
+            for key in ("interval_seconds", "jitter_seconds", "date_window_days"):
+                if key in payload and payload[key] not in (None, ""):
+                    raw[key] = int(payload[key])
+            token = str(payload.get("pushplus_token") or "").strip()
+            if token and token != "__KEEP__":
+                notify = raw.get("notify")
+                if not isinstance(notify, dict):
+                    notify = {"providers": []}
+                    raw["notify"] = notify
+                providers = notify.get("providers")
+                if not isinstance(providers, list):
+                    providers = []
+                    notify["providers"] = providers
+                provider = next(
+                    (p for p in providers if p.get("type") == "pushplus"), None
+                )
+                if provider is None:
+                    providers.insert(0, {"type": "pushplus", "token": token})
+                else:
+                    provider["token"] = token
+                    provider["enabled"] = True
+            self._write_raw(raw)
+            self.reload()
+            return self.config_summary()
+
+    # ------------------------------------------------------------------ actions
+    def test_push(self) -> list[dict[str, Any]]:
+        with self.lock:
+            if not self.config.providers:
+                raise ValueError("No push provider configured")
+            note = build_test_notification(self.config)
+            results = send_all(self.config.providers, note)
+            return [
+                {"provider": result.provider, "ok": result.ok, "detail": result.detail}
+                for result in results
+            ]
+
+    def preview(self, watch_id: str) -> dict[str, Any]:
+        with self.lock:
+            watch = next(
+                (item for item in self.config.watches if item.id == watch_id), None
+            )
+            if watch is None:
+                raise ValueError("Watch not found")
+            state_watch = self.state["watches"].get(watch.id) or {}
+            movie_state = state_watch.get("movie_status") or {}
+            fmt = "/".join(watch.format_filter)
+            fmt_mid = f" {fmt} " if fmt else ""
+            kinds = set(watch.notify_on)
+            if "movie_on_sale" in kinds and "new_screening" in kinds:
+                title = f"《{watch.movie_name}》开售，并新增{fmt_mid}场次"
+            elif "movie_on_sale" in kinds:
+                title = f"《{watch.movie_name}》开始售票"
+            else:
+                title = f"《{watch.movie_name}》新增{fmt_mid}场次"
+
+            lines = [f"城市：{self.config.city.name or self.config.city.code}"]
+            if movie_state.get("open_time"):
+                lines.append(f"上映：{movie_state['open_time']}")
+            sold_type = str(movie_state.get("sold_type") or "")
+            sold_text = {"PRE": "预售", "NORMAL": "上映中"}.get(sold_type, sold_type)
+            if sold_text:
+                lines.append(f"状态：{sold_text}")
+            if movie_state.get("show_marks"):
+                lines.append(f"格式：{', '.join(movie_state['show_marks'])}")
+            if "movie_on_sale" in kinds:
+                bits = []
+                if movie_state.get("available_schedule_count") is not None:
+                    bits.append(
+                        f"{format_counts(movie_state['available_schedule_count'])} 场"
+                    )
+                if movie_state.get("available_cinema_count") is not None:
+                    bits.append(
+                        f"{format_counts(movie_state['available_cinema_count'])} 家影院"
+                    )
+                if bits:
+                    lines.append("当前排期：" + " / ".join(bits))
+                elif movie_state.get("on_sale") is True:
+                    lines.append("当前状态：已开售")
+                elif movie_state.get("on_sale") is False:
+                    lines.append("当前状态：未开售（示例）")
+                else:
+                    lines.append("当前状态：尚未检查")
+            if "new_screening" in kinds:
+                cinema = watch.cinemas[0] if watch.cinemas else None
+                lines.append(f"影院：{cinema.name if cinema else '全城'}")
+                sample_added = False
+                if cinema:
+                    try:
+                        data = self.client.get_cinema_schedules(cinema.id)
+                        items = extract_schedules(
+                            data, watch.movie_id, watch, now_for(self.config),
+                            self.config.date_window_days,
+                        )
+                        for item in items[:2]:
+                            lines.append(schedule_line(item))
+                            sample_added = True
+                    except (TppError, TppTrafficError):
+                        pass
+                if not sample_added:
+                    lines.append(
+                        "示例：19:00 · 影厅 · 格式 · ¥票价"
+                        "（实际触发时会替换为真实时间、影厅和价格）"
+                    )
+            lines.append("数据来源：淘票票，仅供参考，请以官方页面为准")
+            from notifier import Notification
+
+            note = Notification(
+                title=title,
+                lines=lines,
+                link=f"https://m.taopiaopiao.com/main/moviemain/pages/show-detail/index.html?showid={watch.movie_id}",
+            )
+            return {
+                "ok": True,
+                "title": note.title,
+                "markdown": note.markdown(),
+                "html": note.html(),
+                "plain": note.plain(),
+            }
+
+
+class TppHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address: tuple[str, int], service: WatcherService):
+        self.service = service
+        super().__init__(address, Handler)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "TppWatcher/1.0"
+    server: TppHTTPServer
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        LOG.debug("%s - %s", self.address_string(), fmt % args)
+
+    # ------------------------------------------------------------------ helpers
+    def _authorized(self) -> bool:
+        password = self.server.service.config.web_password
+        if not password:
+            return True
+        header = self.headers.get("Authorization", "")
+        if not header.startswith("Basic "):
+            return False
+        try:
+            decoded = base64.b64decode(header[6:]).decode("utf-8")
+            username, _, supplied = decoded.partition(":")
+            return (
+                username == self.server.service.config.web_username
+                and supplied == password
+            )
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _require_auth(self) -> bool:
+        if self._authorized():
+            return True
+        body = b"Authentication required"
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="tpp-watcher"')
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        return False
+
+    def _security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' https://img.alicdn.com https://gw.alicdn.com data:; "
+            "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
+            "connect-src 'self'",
+        )
+
+    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self._security_headers()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid JSON body: {exc}") from exc
+        if not isinstance(value, dict):
+            raise ValueError("JSON body must be an object")
+        return value
+
+    def _serve_index(self) -> None:
+        try:
+            body = INDEX_HTML.read_bytes()
+        except OSError as exc:
+            self._send_json(500, {"ok": False, "error": f"UI file missing: {exc}"})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(body)))
+        self._security_headers()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle_error(self, exc: Exception) -> None:
+        if isinstance(exc, (ConfigError, ValueError, KeyError)):
+            self._send_json(400, {"ok": False, "error": str(exc)})
+        elif isinstance(exc, ShowlistError):
+            self._send_json(502, {"ok": False, "error": str(exc)})
+        elif isinstance(exc, (TppError, TppTrafficError)):
+            self._send_json(502, {"ok": False, "error": str(exc)})
+        else:
+            LOG.error("Web request failed:\n%s", traceback.format_exc())
+            self._send_json(500, {"ok": False, "error": "Internal server error"})
+
+    # ------------------------------------------------------------------ routes
+    def do_GET(self) -> None:  # noqa: N802
+        if not self._require_auth():
+            return
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+        service = self.server.service
+        try:
+            if path in ("/", "/index.html"):
+                self._serve_index()
+            elif path == "/favicon.ico":
+                self.send_response(204)
+                self.end_headers()
+            elif path == "/api/status":
+                self._send_json(200, service.status())
+            elif path == "/api/config":
+                self._send_json(200, service.config_summary())
+            elif path == "/api/upcoming":
+                days = int((query.get("days") or ["30"])[0])
+                days = max(1, min(days, 120))
+                self._send_json(200, {"ok": True, "films": service.upcoming(days)})
+            elif path == "/api/movies":
+                q = (query.get("q") or [""])[0]
+                self._send_json(200, {"ok": True, "films": service.search_movies(q)})
+            elif path == "/api/cinemas":
+                q = (query.get("q") or [""])[0]
+                self._send_json(200, {"ok": True, "cinemas": service.search_cinemas(q)})
+            elif path == "/api/preview":
+                watch_id = (query.get("id") or [""])[0]
+                self._send_json(200, service.preview(watch_id))
+            else:
+                self._send_json(404, {"ok": False, "error": "Not found"})
+        except Exception as exc:  # noqa: BLE001
+            self._handle_error(exc)
+
+    def do_POST(self) -> None:  # noqa: N802
+        if not self._require_auth():
+            return
+        path = urlparse(self.path).path
+        service = self.server.service
+        try:
+            payload = self._read_json()
+            if path == "/api/watches":
+                self._send_json(200, {"ok": True, "watch": service.save_watch(payload)})
+            elif path == "/api/watches/toggle":
+                service.toggle_watch(
+                    str(payload.get("id") or ""), _bool(payload.get("enabled"), True)
+                )
+                self._send_json(200, {"ok": True})
+            elif path == "/api/scan":
+                self._send_json(200, service.scan_now())
+            elif path == "/api/test-push":
+                self._send_json(200, {"ok": True, "results": service.test_push()})
+            elif path == "/api/config":
+                self._send_json(200, service.update_settings(payload))
+            else:
+                self._send_json(404, {"ok": False, "error": "Not found"})
+        except Exception as exc:  # noqa: BLE001
+            self._handle_error(exc)
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        if not self._require_auth():
+            return
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query)
+        try:
+            if parsed.path == "/api/watches":
+                watch_id = (query.get("id") or [""])[0]
+                if not watch_id:
+                    raise ValueError("Missing watch id")
+                self.server.service.delete_watch(watch_id)
+                self._send_json(200, {"ok": True})
+            else:
+                self._send_json(404, {"ok": False, "error": "Not found"})
+        except Exception as exc:  # noqa: BLE001
+            self._handle_error(exc)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="TaoPiaoPiao watcher web UI")
+    parser.add_argument("--config", default="config.json")
+    parser.add_argument("--host", default="")
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--verbose", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    service = WatcherService(args.config)
+    service.start()
+    host = args.host or service.config.web_host
+    port = args.port or service.config.web_port
+    server = TppHTTPServer((host, port), service)
+
+    def _stop(_signum: int, _frame: Any) -> None:
+        LOG.info("Stopping on signal %s", _signum)
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+    display_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    LOG.info("Web UI: http://%s:%s/", display_host, port)
+    if not service.config.web_password:
+        LOG.warning("Web UI has no password; only expose it on a trusted LAN")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        service.stop_event.set()
+        server.server_close()
+        LOG.info("Stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
