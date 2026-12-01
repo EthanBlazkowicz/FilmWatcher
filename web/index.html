@@ -240,6 +240,8 @@
     background: var(--panel); border: 1px solid var(--border);
     border-radius: 20px; box-shadow: 0 30px 90px rgba(0,0,0,.6);
   }
+  .confirm-card { width: min(460px, 100%); }
+  .confirm-card .modal-body p { margin: 0; color: #c7cfdd; font-size: 14px; line-height: 1.65; }
   .modal-head { display: flex; justify-content: space-between; align-items: center; padding: 18px 22px; border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--panel); z-index: 2; }
   .modal-head h2 { margin: 0; font-size: 19px; }
   .modal-body { padding: 20px 22px; display: flex; flex-direction: column; gap: 16px; }
@@ -488,6 +490,22 @@
   </div>
 </div>
 
+<div id="confirmModal" class="modal hidden">
+  <div class="modal-card confirm-card">
+    <div class="modal-head">
+      <h2 id="confirmTitle">确认</h2>
+      <button id="confirmClose" class="icon-btn">✕</button>
+    </div>
+    <div class="modal-body">
+      <p id="confirmMessage"></p>
+    </div>
+    <div class="modal-foot">
+      <button id="confirmCancel" class="btn">取消</button>
+      <button id="confirmOk" class="btn primary">确认</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast hidden"></div>
 
 <script>
@@ -587,6 +605,39 @@ function toast(message, kind = "ok") {
   el.className = `toast ${kind}`;
   clearTimeout(toast._timer);
   toast._timer = setTimeout(() => el.classList.add("hidden"), 3800);
+}
+
+function confirmDialog({ title, message, confirmText = "确认", danger = false }) {
+  return new Promise((resolve) => {
+    const modal = $("#confirmModal");
+    const ok = $("#confirmOk");
+    const cancel = $("#confirmCancel");
+    const close = $("#confirmClose");
+    $("#confirmTitle").textContent = title;
+    $("#confirmMessage").textContent = message;
+    ok.textContent = confirmText;
+    ok.className = `btn ${danger ? "danger" : "primary"}`;
+    modal.classList.remove("hidden");
+
+    const finish = (result) => {
+      modal.classList.add("hidden");
+      ok.removeEventListener("click", onOk);
+      cancel.removeEventListener("click", onCancel);
+      close.removeEventListener("click", onCancel);
+      modal.removeEventListener("click", onBackdrop);
+      document.removeEventListener("keydown", onKey);
+      resolve(result);
+    };
+    const onOk = () => finish(true);
+    const onCancel = () => finish(false);
+    const onBackdrop = (event) => { if (event.target === modal) finish(false); };
+    const onKey = (event) => { if (event.key === "Escape") finish(false); };
+    ok.addEventListener("click", onOk);
+    cancel.addEventListener("click", onCancel);
+    close.addEventListener("click", onCancel);
+    modal.addEventListener("click", onBackdrop);
+    document.addEventListener("keydown", onKey);
+  });
 }
 
 async function api(path, options = {}) {
@@ -1008,9 +1059,11 @@ async function saveWatch() {
     return;
   }
   if (notifyOn.includes("new_screening") && !state.selectedCinemas.length) {
-    const proceed = confirm(
-      "没有选择影院：新增场次提醒会按“全城排期数量变化”触发，热门影片可能比较频繁。\n\n仍要保存吗？"
-    );
+    const proceed = await confirmDialog({
+      title: "没有选择影院",
+      message: "新增场次提醒会按“全城排期数量变化”触发，热门影片可能比较频繁。仍要保存吗？",
+      confirmText: "仍要保存",
+    });
     if (!proceed) return;
   }
   const extra = $("#formatExtra").value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
@@ -1163,7 +1216,15 @@ async function toggleWatch(id, enabled) {
 }
 
 async function deleteWatch(id) {
-  if (!confirm("确定删除这个监控吗？")) return;
+  const watch = state.status?.watches.find((item) => item.id === id);
+  const name = watch?.movie?.name || "这个监控";
+  const proceed = await confirmDialog({
+    title: "删除监控",
+    message: `确定不再监控《${name}》吗？`,
+    confirmText: "删除",
+    danger: true,
+  });
+  if (!proceed) return;
   try {
     await api(`/api/watches?id=${encodeURIComponent(id)}`, { method: "DELETE" });
     toast("监控已删除");
@@ -1242,6 +1303,7 @@ $("#testPush").addEventListener("click", testPush);
 
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
+  if (!$("#confirmModal").classList.contains("hidden")) return;
   closeWatchForm();
   $("#previewModal").classList.add("hidden");
   $("#logsModal").classList.add("hidden");

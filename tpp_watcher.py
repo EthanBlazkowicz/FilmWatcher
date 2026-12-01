@@ -164,8 +164,8 @@ def load_config(path: str | Path) -> Config:
         raise ConfigError("config.city.code is required (e.g. Shanghai = 310100)")
 
     watches_raw = raw.get("watches")
-    if not isinstance(watches_raw, list) or not watches_raw:
-        raise ConfigError("config.watches must be a non-empty array")
+    if not isinstance(watches_raw, list):
+        raise ConfigError("config.watches must be an array")
 
     watches: list[Watch] = []
     for index, item in enumerate(watches_raw):
@@ -926,6 +926,9 @@ def _run_cycle(
 ) -> tuple[bool, bool, list[Event]]:
     """Run one cycle. Returns (traffic_error, state_changed, events)."""
     cycle_events: list[Event] = []
+    if not any(watch.enabled for watch in config.watches):
+        LOG.debug("No enabled watches; skipping cycle")
+        return False, False, cycle_events
     try:
         index = build_movie_index(client, config.city.code)
     except TppTrafficError as exc:

@@ -361,6 +361,8 @@ Start with **PushPlus**. If you prefer a native iPhone notification, use **Bark*
 
 ### `watches[]`
 
+The array may be empty. The watcher idles quietly until you add a watch, and you can delete the last watch from the web UI.
+
 - `id`: any stable name. Changing it starts a new baseline.
 - `movie.name`: exact title, or a distinctive substring.
 - `movie.id`: TaoPiaoPiao `showId` / `showid`. Strongly recommended; it avoids title ambiguity between a film and a similarly named sequel.
