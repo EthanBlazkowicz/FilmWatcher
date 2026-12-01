@@ -13,6 +13,7 @@ from tpp_watcher import (
     extract_schedules,
     movie_status,
     resolve_movie,
+    resolve_movie_with_detail,
     seconds_until_next_slot,
 )
 
@@ -208,6 +209,22 @@ class EvaluateTests(unittest.TestCase):
         )
         self.assertEqual(events, [])
         self.assertEqual(new_state["cinemas"]["99999"]["schedule_ids"], ["new"])
+
+
+class DetailFallbackTests(unittest.TestCase):
+    def test_detail_fallback_keeps_poster(self):
+        class FakeClient:
+            def get_movie_detail(self, movie_id):
+                return {
+                    "id": movie_id,
+                    "showName": "测试影片",
+                    "hasSchedule": False,
+                    "poster": "i1/test-poster.jpg",
+                }
+
+        watch = Watch("w", "测试影片", "123456")
+        movie = resolve_movie_with_detail(FakeClient(), watch, {})
+        self.assertEqual(movie["poster"], "i1/test-poster.jpg")
 
 
 class ScheduleTests(unittest.TestCase):

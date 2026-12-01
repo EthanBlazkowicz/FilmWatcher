@@ -436,6 +436,7 @@ def resolve_movie_with_detail(
         "openTime": detail.get("openTime") or detail.get("openDay") or "",
         "soldType": detail.get("soldType"),
         "showMarks": detail.get("showMarks") or [],
+        "poster": detail.get("poster") or "",
     }
 
 
