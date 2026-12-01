@@ -14,15 +14,18 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hmac
 import json
 import logging
 import os
 import random
 import re
 import signal
+import tempfile
 import threading
 import time
 import traceback
+import uuid
 from collections import deque
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -76,6 +79,15 @@ def _bool(value: Any, default: bool = True) -> bool:
     return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
+def _valid_hhmm(value: str) -> bool:
+    try:
+        hour, minute = value.split(":", 1)
+        hour, minute = int(hour), int(minute)
+        return 0 <= hour < 24 and 0 <= minute < 60
+    except (TypeError, ValueError):
+        return False
+
+
 class _LogBuffer(logging.Handler):
     def __init__(self, buffer: deque[str]) -> None:
         super().__init__()
@@ -93,6 +105,7 @@ class WatcherService:
         self.config_path = Path(config_path)
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
+        self.wake_event = threading.Event()
         self.config = load_config(self.config_path)
         self.client = TppClient(platform=self.config.platform)
         self.state = load_state(self.config.state_file)
@@ -104,6 +117,7 @@ class WatcherService:
         self.last_events: list[dict[str, Any]] = []
         self.logs: deque[str] = deque(maxlen=300)
         self._index_cache: tuple[float, dict[str, dict[str, Any]]] | None = None
+        self._index_error_until = 0.0
         self._upcoming_cache: tuple[float, list[dict[str, Any]]] | None = None
         self._mobile_upcoming_cache: dict[tuple[str, int], tuple[float, list[dict[str, Any]]]] = {}
         self._cinema_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
@@ -118,6 +132,10 @@ class WatcherService:
         self.thread = threading.Thread(target=self._loop, name="tpp-watcher", daemon=True)
         self.thread.start()
 
+    def stop(self) -> None:
+        self.stop_event.set()
+        self.wake_event.set()
+
     def _loop(self) -> None:
         while not self.stop_event.is_set():
             result = self.scan()
@@ -130,7 +148,9 @@ class WatcherService:
                 now_for(self.config) + timedelta(seconds=delay)
             ).isoformat()
             LOG.info("Next scan at %s", self.next_cycle_at)
-            if self.stop_event.wait(delay):
+            self.wake_event.wait(delay)
+            self.wake_event.clear()
+            if self.stop_event.is_set():
                 break
 
     def reload(self) -> None:
@@ -139,6 +159,7 @@ class WatcherService:
             self.client = TppClient(platform=self.config.platform)
             self.state = load_state(self.config.state_file)
             self._index_cache = None
+            self._index_error_until = 0.0
             self._upcoming_cache = None
             self._mobile_upcoming_cache.clear()
             self._cinema_cache.clear()
@@ -154,13 +175,28 @@ class WatcherService:
         return raw
 
     def _write_raw(self, raw: dict[str, Any]) -> None:
-        temp = self.config_path.with_name(self.config_path.name + ".tmp")
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f".{self.config_path.name}.",
+            suffix=".tmp",
+            dir=str(self.config_path.parent),
+        )
+        temp = Path(temp_name)
         try:
-            temp.write_text(
-                json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-            )
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temp, 0o600)
             load_config(temp)  # validate before replacing the live config
             os.replace(temp, self.config_path)
+            try:
+                dir_fd = os.open(self.config_path.parent, os.O_DIRECTORY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except (AttributeError, OSError):
+                pass
         finally:
             if temp.exists():
                 try:
@@ -186,6 +222,7 @@ class WatcherService:
                 return {
                     "ok": not traffic,
                     "traffic": traffic,
+                    "error": self.last_error,
                     "changed": changed,
                     "events": self.last_events,
                 }
@@ -216,11 +253,15 @@ class WatcherService:
         now = time.monotonic()
         if self._index_cache and now - self._index_cache[0] < 600:
             return self._index_cache[1]
+        if self._index_error_until and now < self._index_error_until:
+            return {}
         try:
             index = build_movie_index(self.client, self.config.city.code)
         except (TppError, TppTrafficError) as exc:
             LOG.warning("Could not load the city movie index: %s", exc)
-            index = {}
+            self._index_error_until = now + 60
+            return {}
+        self._index_error_until = 0.0
         self._index_cache = (now, index)
         return index
 
@@ -238,15 +279,31 @@ class WatcherService:
             cached = self._mobile_upcoming_cache.get(key)
             if cached and time.monotonic() - cached[0] < 600:
                 return cached[1]
+            client = self.client
+            city_code = self.config.city.code
+            today = now_for(self.config).date()
 
-            films: list[dict[str, Any]] = []
-            try:
-                films = fetch_mobile_upcoming(self.client, self.config.city.code, days)
-            except (MobileUpcomingError, TppTrafficError) as exc:
-                LOG.warning("Mobile upcoming list failed (%s); using PC show list", exc)
+        # The mobile list can take several paginated requests. Do not hold the
+        # service lock while waiting on the network; status/config requests must
+        # remain responsive.
+        films: list[dict[str, Any]] = []
+        try:
+            films = fetch_mobile_upcoming(
+                client, city_code, days, today=today
+            )
+        except (MobileUpcomingError, TppTrafficError) as exc:
+            LOG.warning("Mobile upcoming list failed (%s); using PC show list", exc)
+
+        with self.lock:
+            cached = self._mobile_upcoming_cache.get(key)
+            if cached and time.monotonic() - cached[0] < 600:
+                hidden = {str(item) for item in self.config.hidden_upcoming}
+                for film in cached[1]:
+                    film["hidden"] = str(film.get("id")) in hidden
+                return cached[1]
 
             if not films:
-                fallback = filter_upcoming(self._upcoming(), days=days)
+                fallback = filter_upcoming(self._upcoming(), days=days, today=today)
                 index = self._movie_index()
                 for film in fallback:
                     item = dict(film)
@@ -291,12 +348,15 @@ class WatcherService:
                     item.get("name") or "",
                 )
             )
+            hidden = {str(item) for item in self.config.hidden_upcoming}
+            for film in films:
+                film["hidden"] = str(film.get("id")) in hidden
             self._mobile_upcoming_cache[key] = (time.monotonic(), films)
             return films
 
     def search_movies(self, query: str = "") -> list[dict[str, Any]]:
         with self.lock:
-            needle = (query or "").strip().lower()
+            needle = (query or "").strip()[:200].lower()
             index = self._movie_index()
             results: list[dict[str, Any]] = []
             seen: set[str] = set()
@@ -343,7 +403,7 @@ class WatcherService:
 
     def search_cinemas(self, query: str = "") -> list[dict[str, Any]]:
         with self.lock:
-            needle = (query or "").strip()
+            needle = (query or "").strip()[:200]
             if not needle:
                 return []
             city = self.config.city
@@ -416,6 +476,10 @@ class WatcherService:
             for watch in self.config.watches:
                 state_watch = self.state["watches"].get(watch.id) or {}
                 movie_status_value = state_watch.get("movie_status") or {}
+                if movie_status_value.get("id") and str(
+                    movie_status_value.get("id")
+                ) != str(watch.movie_id):
+                    movie_status_value = {}
                 cinema_state = state_watch.get("cinemas") or {}
                 cinemas = []
                 for cinema in watch.cinemas:
@@ -509,10 +573,10 @@ class WatcherService:
             time_after = str(payload.get("time_after") or "").strip() or None
             time_before = str(payload.get("time_before") or "").strip() or None
             for value in (time_after, time_before):
-                if value and not TIME_RE.match(value):
-                    raise ValueError("Time filters must look like 19:00")
+                if value and (not TIME_RE.match(value) or not _valid_hhmm(value)):
+                    raise ValueError("Time filters must be valid times like 19:00")
             watch_id = str(payload.get("id") or "").strip() or (
-                f"watch-{movie_id}-{int(time.time())}"
+                f"watch-{movie_id}-{uuid.uuid4().hex[:8]}"
             )
             watch = {
                 "id": watch_id,
@@ -533,6 +597,10 @@ class WatcherService:
             raw["watches"].append(watch)
             self._write_raw(raw)
             self.reload()
+            # Editing a watch must start a fresh baseline; old state may belong
+            # to a different film/cinema set.
+            self.state["watches"].pop(watch_id, None)
+            save_state(self.config.state_file, self.state)
             return watch
 
     def delete_watch(self, watch_id: str) -> None:
@@ -547,12 +615,29 @@ class WatcherService:
             self.state["watches"].pop(watch_id, None)
             save_state(self.config.state_file, self.state)
 
+    def hide_upcoming(self, movie_id: str, hidden: bool = True) -> None:
+        with self.lock:
+            movie_id = str(movie_id).strip()
+            if not movie_id:
+                raise ValueError("Missing movie id")
+            raw = self._read_raw()
+            hidden_ids = {str(item) for item in raw.get("hidden_upcoming") or []}
+            if hidden:
+                hidden_ids.add(movie_id)
+            else:
+                hidden_ids.discard(movie_id)
+            raw["hidden_upcoming"] = sorted(hidden_ids)
+            self._write_raw(raw)
+            self.reload()
+
     def toggle_watch(self, watch_id: str, enabled: bool) -> None:
         with self.lock:
             raw = self._read_raw()
             found = False
+            was_enabled = True
             for item in raw.get("watches") or []:
                 if str(item.get("id")) == watch_id:
+                    was_enabled = _bool(item.get("enabled"), True)
                     item["enabled"] = bool(enabled)
                     found = True
                     break
@@ -560,6 +645,10 @@ class WatcherService:
                 raise ValueError("Watch not found")
             self._write_raw(raw)
             self.reload()
+            if enabled and not was_enabled:
+                # Re-enabling must not replay every screening since the pause.
+                self.state["watches"].pop(watch_id, None)
+                save_state(self.config.state_file, self.state)
 
     def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
@@ -579,13 +668,17 @@ class WatcherService:
             token = str(payload.get("pushplus_token") or "").strip()
             if token and token != "__KEEP__":
                 notify = raw.get("notify")
-                if not isinstance(notify, dict):
-                    notify = {"providers": []}
-                    raw["notify"] = notify
-                providers = notify.get("providers")
-                if not isinstance(providers, list):
-                    providers = []
-                    notify["providers"] = providers
+                if isinstance(notify, list):
+                    notify_out = {"providers": notify}
+                elif isinstance(notify, dict) and isinstance(notify.get("providers"), list):
+                    notify_out = dict(notify)
+                elif isinstance(notify, dict) and notify.get("type"):
+                    notify_out = {"providers": [dict(notify)]}
+                else:
+                    notify_out = {"providers": []}
+                providers = [
+                    item for item in notify_out["providers"] if isinstance(item, dict)
+                ]
                 provider = next(
                     (p for p in providers if p.get("type") == "pushplus"), None
                 )
@@ -594,21 +687,25 @@ class WatcherService:
                 else:
                     provider["token"] = token
                     provider["enabled"] = True
+                notify_out["providers"] = providers
+                raw["notify"] = notify_out
             self._write_raw(raw)
             self.reload()
+            self.wake_event.set()
             return self.config_summary()
 
     # ------------------------------------------------------------------ actions
     def test_push(self) -> list[dict[str, Any]]:
         with self.lock:
-            if not self.config.providers:
-                raise ValueError("No push provider configured")
+            providers = list(self.config.providers)
             note = build_test_notification(self.config)
-            results = send_all(self.config.providers, note)
-            return [
-                {"provider": result.provider, "ok": result.ok, "detail": result.detail}
-                for result in results
-            ]
+        if not providers:
+            raise ValueError("No push provider configured")
+        results = send_all(providers, note)
+        return [
+            {"provider": result.provider, "ok": result.ok, "detail": result.detail}
+            for result in results
+        ]
 
     def preview(self, watch_id: str) -> dict[str, Any]:
         with self.lock:
@@ -619,6 +716,8 @@ class WatcherService:
                 raise ValueError("Watch not found")
             state_watch = self.state["watches"].get(watch.id) or {}
             movie_state = state_watch.get("movie_status") or {}
+            if movie_state.get("id") and str(movie_state.get("id")) != str(watch.movie_id):
+                movie_state = {}
             fmt = "/".join(watch.format_filter)
             fmt_mid = f" {fmt} " if fmt else ""
             kinds = set(watch.notify_on)
@@ -721,10 +820,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             decoded = base64.b64decode(header[6:]).decode("utf-8")
             username, _, supplied = decoded.partition(":")
-            return (
-                username == self.server.service.config.web_username
-                and supplied == password
-            )
+            return hmac.compare_digest(
+                username, self.server.service.config.web_username
+            ) and hmac.compare_digest(supplied, password)
         except Exception:  # noqa: BLE001
             return False
 
@@ -761,8 +859,25 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _check_mutation_request(self) -> None:
+        content_type = (
+            self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        )
+        if content_type != "application/json":
+            raise PermissionError("Content-Type must be application/json")
+        origin = self.headers.get("Origin")
+        if origin:
+            parsed = urlparse(origin)
+            if parsed.netloc != self.headers.get("Host", ""):
+                raise PermissionError("Cross-origin request rejected")
+        fetch_site = self.headers.get("Sec-Fetch-Site")
+        if fetch_site and fetch_site not in ("same-origin", "none"):
+            raise PermissionError("Cross-site request rejected")
+
     def _read_json(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length") or 0)
+        if length > 1_000_000:
+            raise ValueError("Request body too large")
         if length <= 0:
             return {}
         raw = self.rfile.read(length)
@@ -789,7 +904,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _handle_error(self, exc: Exception) -> None:
-        if isinstance(exc, (ConfigError, ValueError, KeyError)):
+        if isinstance(exc, PermissionError):
+            self._send_json(403, {"ok": False, "error": str(exc)})
+        elif isinstance(exc, (ConfigError, ValueError, KeyError)):
             self._send_json(400, {"ok": False, "error": str(exc)})
         elif isinstance(exc, ShowlistError):
             self._send_json(502, {"ok": False, "error": str(exc)})
@@ -822,10 +939,10 @@ class Handler(BaseHTTPRequestHandler):
                 days = max(1, min(days, 120))
                 self._send_json(200, {"ok": True, "films": service.upcoming(days)})
             elif path == "/api/movies":
-                q = (query.get("q") or [""])[0]
+                q = (query.get("q") or [""])[0][:200]
                 self._send_json(200, {"ok": True, "films": service.search_movies(q)})
             elif path == "/api/cinemas":
-                q = (query.get("q") or [""])[0]
+                q = (query.get("q") or [""])[0][:200]
                 self._send_json(200, {"ok": True, "cinemas": service.search_cinemas(q)})
             elif path == "/api/preview":
                 watch_id = (query.get("id") or [""])[0]
@@ -841,12 +958,18 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         service = self.server.service
         try:
+            self._check_mutation_request()
             payload = self._read_json()
             if path == "/api/watches":
                 self._send_json(200, {"ok": True, "watch": service.save_watch(payload)})
             elif path == "/api/watches/toggle":
                 service.toggle_watch(
                     str(payload.get("id") or ""), _bool(payload.get("enabled"), True)
+                )
+                self._send_json(200, {"ok": True})
+            elif path == "/api/upcoming/hide":
+                service.hide_upcoming(
+                    str(payload.get("id") or ""), _bool(payload.get("hidden"), True)
                 )
                 self._send_json(200, {"ok": True})
             elif path == "/api/scan":
@@ -866,6 +989,7 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
         try:
+            self._check_mutation_request()
             if parsed.path == "/api/watches":
                 watch_id = (query.get("id") or [""])[0]
                 if not watch_id:
@@ -894,7 +1018,11 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)-7s %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    service = WatcherService(args.config)
+    try:
+        service = WatcherService(args.config)
+    except ConfigError as exc:
+        LOG.error("Cannot start: %s", exc)
+        return 2
     service.start()
     host = args.host or service.config.web_host
     port = args.port or service.config.web_port
@@ -915,7 +1043,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        service.stop_event.set()
+        service.stop()
         server.server_close()
         LOG.info("Stopped")
     return 0

@@ -20,6 +20,7 @@ import os
 import random
 import signal
 import sys
+import tempfile
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -64,10 +65,11 @@ class Watch:
     enabled: bool = True
     poster: str = ""
 
-    def fingerprint(self, date_window_days: int) -> str:
+    def fingerprint(self, date_window_days: int, city_code: str = "") -> str:
         payload = {
             "movie_id": self.movie_id,
             "movie_name": self.movie_name,
+            "city_code": city_code,
             "cinemas": [c.id for c in self.cinemas],
             "notify_on": sorted(self.notify_on),
             "format_filter": [x.lower() for x in self.format_filter],
@@ -105,6 +107,7 @@ class Config:
     web_port: int = 8787
     web_username: str = "admin"
     web_password: str = ""
+    hidden_upcoming: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -139,6 +142,17 @@ def _truthy(value: Any, default: bool = True) -> bool:
     return str(value).strip().lower() not in ("", "0", "false", "no", "off")
 
 
+def _valid_hhmm(value: str | None) -> bool:
+    if not value:
+        return True
+    try:
+        hour, minute = str(value).split(":", 1)
+        hour, minute = int(hour), int(minute)
+        return 0 <= hour < 24 and 0 <= minute < 60
+    except (TypeError, ValueError):
+        return False
+
+
 def load_config(path: str | Path) -> Config:
     p = Path(path)
     if not p.exists():
@@ -147,6 +161,8 @@ def load_config(path: str | Path) -> Config:
         raw = json.loads(p.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise ConfigError(f"Config is not valid JSON: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError("Config must be a JSON object")
 
     city_raw = raw.get("city")
     if isinstance(city_raw, str):
@@ -200,6 +216,15 @@ def load_config(path: str | Path) -> Config:
                 f"Use {', '.join(sorted(VALID_NOTIFY_ON))}"
             )
 
+        time_after = item.get("time_after")
+        time_before = item.get("time_before")
+        time_after = str(time_after).strip() if time_after else None
+        time_before = str(time_before).strip() if time_before else None
+        if not _valid_hhmm(time_after) or not _valid_hhmm(time_before):
+            raise ConfigError(
+                f"watches[{index}].time_after/time_before must be valid HH:MM values"
+            )
+
         watch = Watch(
             id=str(item.get("id") or movie_id or movie_name or f"watch-{index + 1}"),
             movie_name=movie_name,
@@ -207,10 +232,10 @@ def load_config(path: str | Path) -> Config:
             cinemas=cinemas,
             notify_on=notify_on,
             format_filter=_string_list(item.get("format_filter")),
-            time_after=item.get("time_after"),
-            time_before=item.get("time_before"),
-            only_sellable=bool(item.get("only_sellable", True)),
-            enabled=bool(item.get("enabled", True)),
+            time_after=time_after,
+            time_before=time_before,
+            only_sellable=_truthy(item.get("only_sellable"), True),
+            enabled=_truthy(item.get("enabled"), True),
             poster=movie_poster,
         )
         if not watch.movie_name and not watch.movie_id:
@@ -262,6 +287,7 @@ def load_config(path: str | Path) -> Config:
         web_port=int(web_raw.get("port", 8787)),
         web_username=str(web_raw.get("username", "admin")),
         web_password=str(web_raw.get("password", "")),
+        hidden_upcoming=sorted(set(_string_list(raw.get("hidden_upcoming")))),
     )
 
 
@@ -281,9 +307,28 @@ def load_state(path: Path) -> dict[str, Any]:
 
 def save_state(path: Path, state: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temp, path)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(state, ensure_ascii=False, indent=2))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp, 0o600)
+        os.replace(temp, path)
+        try:
+            dir_fd = os.open(path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except (AttributeError, OSError):
+            pass
+    finally:
+        if temp.exists():
+            temp.unlink(missing_ok=True)
 
 
 # --------------------------------------------------------------------------- helpers
@@ -366,7 +411,7 @@ def format_counts(value: Any) -> str:
 
 
 def movie_status(movie: dict[str, Any]) -> dict[str, Any]:
-    has_schedule = bool(movie.get("hasSchedule"))
+    has_schedule = _truthy(movie.get("hasSchedule"), False)
     count = movie.get("availableScheduleCount")
     try:
         count = int(count) if count is not None else None
@@ -401,7 +446,16 @@ def movie_status(movie: dict[str, Any]) -> dict[str, Any]:
 
 def build_movie_index(client: TppClient, city_code: str) -> dict[str, dict[str, Any]]:
     index: dict[str, dict[str, Any]] = {}
-    for source in (client.get_city_movies(city_code), client.get_soon_shows(city_code)):
+    errors: list[str] = []
+    for fetch in (client.get_city_movies, client.get_soon_shows):
+        try:
+            source = fetch(city_code)
+        except TppTrafficError:
+            raise
+        except TppError as exc:
+            errors.append(str(exc))
+            LOG.warning("Movie index source failed: %s", exc)
+            continue
         for movie in source:
             mid = str(movie.get("id") or "")
             if not mid:
@@ -413,6 +467,8 @@ def build_movie_index(client: TppClient, city_code: str) -> dict[str, dict[str, 
             for key, value in movie.items():
                 if index[mid].get(key) in (None, "", [], {}) and value not in (None, "", [], {}):
                     index[mid][key] = value
+    if not index:
+        raise TppError("; ".join(errors) or "TaoPiaoPiao movie index was empty")
     return index
 
 
@@ -427,6 +483,8 @@ def resolve_movie_with_detail(
         return movie
     try:
         detail = client.get_movie_detail(watch.movie_id)
+    except TppTrafficError:
+        raise
     except TppError as exc:
         LOG.warning("Watch %s: movie detail lookup failed: %s", watch.id, exc)
         return None
@@ -596,7 +654,7 @@ def evaluate_watch(
     now: datetime,
 ) -> tuple[list[Event], dict[str, Any], bool]:
     """Return (events, new_state, was_baseline)."""
-    fingerprint = watch.fingerprint(config.date_window_days)
+    fingerprint = watch.fingerprint(config.date_window_days, config.city.code)
     first_run = (
         state_watch is None
         or state_watch.get("fingerprint") != fingerprint
@@ -748,14 +806,23 @@ def build_notification(events: list[Event], watch: Watch, config: Config) -> Not
             )
 
     if "new_screening" in kinds:
+        total = sum(
+            len(event.schedules) for event in events if event.kind == "new_screening"
+        )
+        shown = 0
         for event in events:
             if event.kind != "new_screening" or event.cinema is None:
                 continue
             lines.append(f"影院：{event.cinema.name or event.cinema.id}")
-            for item in event.schedules[:8]:
+            for item in event.schedules:
+                if shown >= 10:
+                    break
                 lines.append(schedule_line(item))
-            if len(event.schedules) > 8:
-                lines.append(f"… 另有 {len(event.schedules) - 8} 场")
+                shown += 1
+            if shown >= 10:
+                break
+        if total > shown:
+            lines.append(f"… 另有 {total - shown} 场")
 
     lines.append("数据来源：淘票票，仅供参考，请以官方页面为准")
     return Notification(title=title, lines=lines, link=movie_link(status.get("id") or watch.movie_id))
@@ -940,7 +1007,7 @@ def _run_cycle(
         return True, False, cycle_events
     except TppError as exc:
         LOG.error("Could not load the city list: %s", exc)
-        return False, False, cycle_events
+        raise
 
     cinema_cache: dict[str, dict[str, Any] | None] = {}
     changed = False
@@ -993,17 +1060,22 @@ def _run_cycle(
         for line in note.lines:
             LOG.info("  %s", line)
 
-        if no_notify:
-            LOG.warning("--no-notify is set; state will be advanced without sending")
+        enabled_providers = [
+            provider for provider in config.providers
+            if provider.get("enabled", True) is not False
+        ]
+        if no_notify or not enabled_providers:
+            if not enabled_providers:
+                LOG.warning(
+                    "No enabled notify providers; advancing state without sending"
+                )
+            else:
+                LOG.warning("--no-notify is set; state will be advanced without sending")
             state["watches"][watch.id] = new_state
             changed = True
             continue
 
-        if not config.providers:
-            LOG.error("No notify providers configured; state will not be advanced")
-            continue
-
-        results = send_all(config.providers, note)
+        results = send_all(enabled_providers, note)
         if any(result.ok for result in results):
             state["watches"][watch.id] = new_state
             changed = True

@@ -93,7 +93,7 @@ def _movie_from_cms(data: dict[str, Any]) -> dict[str, Any] | None:
     release_text = str(
         features.get("openTime") or data.get("openDay") or data.get("openTime") or ""
     )
-    release_date = str(data.get("openTime") or release_text[:10])
+    release_date = str(data.get("openTime") or release_text).split(" ", 1)[0]
     if not release_date:
         return None
 
@@ -179,13 +179,14 @@ def fetch_mobile_upcoming(
     city_code: str,
     days: int = 30,
     max_pages: int = MAX_PAGES,
+    today: date | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch upcoming films from the mobile CMS, filtered to the next N days.
 
     Raises MobileUpcomingError if the first page cannot be read. Later page
     failures return the pages already collected.
     """
-    today = date.today()
+    today = today or date.today()
     end = today + timedelta(days=days)
     films: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -220,9 +221,7 @@ def fetch_mobile_upcoming(
         layer_id = new_layer or layer_id
         section_id = new_section or section_id
 
-        page_movies = []
-        for node in nodes:
-            page_movies.extend(_collect_movie_nodes(node))
+        page_movies = _collect_movie_nodes(component)
         if not page_movies:
             break
 

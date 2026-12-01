@@ -46,6 +46,18 @@ class MobileUpcomingTests(unittest.TestCase):
         self.assertEqual(film["show_marks"], ["IMAX2D", "2D"])
         self.assertEqual(film["notify_default"], "new_screening")
 
+    def test_release_date_from_full_datetime(self):
+        film = _movie_from_cms(
+            {
+                "id": "1",
+                "showName": "测试影片",
+                "openTime": "2026-12-04 09:00:00",
+                "hasSchedule": "false",
+            }
+        )
+        assert film is not None
+        self.assertEqual(film["release_date"], "2026-12-04")
+
     def test_not_on_sale(self):
         film = _movie_from_cms(
             {

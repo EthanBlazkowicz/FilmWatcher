@@ -35,7 +35,7 @@ Then open <http://127.0.0.1:8787/> (or `http://<router-ip>:8787/` on iStoreOS).
 Like the mobile TaoPiaoPiao page, the main navigation is just two tabs:
 
 - **我的关注** — the films you are watching, grouped into 已开售 / 待开售 / 已暂停, with poster, cinema, schedule count, edit/pause/delete, and a **预览推送** button that shows the exact Markdown that will be sent.
-- **即将上映** — the mobile H5 “即将上映” list, grouped by release date (明天 / 后天 / 周几), with a “监控此片” button. The mobile CMS provides 320×320 posters, so the cards stay sharp.
+- **即将上映** — the mobile H5 “即将上映” list, grouped by release date (明天 / 后天 / 周几), with **监控** / **隐藏** buttons and filters for 已开售 / 未开售 and hidden films. The mobile CMS provides 320×320 posters, so the cards stay sharp.
 
 Settings and logs live behind the ⚙ and ☰ buttons in the header.
 
@@ -43,7 +43,7 @@ Scans are aligned to wall-clock slots: with the default `interval_seconds: 1800`
 
 The web server runs the watcher in a background thread, so one process does both. The old headless command (`tpp_watcher.py run`) still works.
 
-> **Security:** the UI can edit watches and send test pushes. By default `web.password` is empty, which is fine on a trusted LAN. Set `web.password` in `config.json` before exposing port 8787 beyond your LAN. Do not publish 8787 to the internet.
+> **Security:** the UI can edit watches and send test pushes. By default `web.password` is empty, which is fine on a trusted LAN. Set `web.password` in `config.json` before exposing port 8787 beyond your LAN. Do not publish 8787 to the internet. Mutating API calls require `Content-Type: application/json` and are protected against cross-origin browser requests; external scripts must send that header.
 
 ---
 
@@ -387,6 +387,7 @@ The array may be empty. The watcher idles quietly until you add a watch, and you
 - `platform`: TaoPiaoPiao H5 platform id; default `2`.
 - `timezone`: default `Asia/Shanghai`.
 - `state_file`: where the baseline lives. Relative paths are relative to `config.json`.
+- `hidden_upcoming`: movie IDs hidden in the web UI’s 即将上映 tab. The UI manages this list; you normally do not need to edit it by hand.
 
 ### How the baseline works
 
@@ -416,6 +417,8 @@ The array may be empty. The watcher idles quietly until you add a watch, and you
 | `state` | Print the saved state JSON |
 
 All commands accept `--config path` and `--verbose`.
+
+Do not run `check --save` or a second `run` against the same config/state while the web container is running. The web service is the primary writer; stop the container first if you need to write a baseline from the CLI.
 
 ### Finding IDs manually
 

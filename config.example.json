@@ -7,6 +7,7 @@
     "lng": 121.4737
   },
   "state_file": "data/state.json",
+  "hidden_upcoming": [],
   "interval_seconds": 1800,
   "jitter_seconds": 0,
   "date_window_days": 60,

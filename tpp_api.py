@@ -121,6 +121,10 @@ class TppClient:
                 return response.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", "replace")[:500]
+            if exc.code in (403, 429, 502, 503, 504):
+                raise TppTrafficError(
+                    f"HTTP {exc.code} from TaoPiaoPiao: {body}"
+                ) from exc
             raise TppError(f"HTTP {exc.code} from TaoPiaoPiao: {body}") from exc
         except urllib.error.URLError as exc:
             raise TppError(f"Network error talking to TaoPiaoPiao: {exc.reason}") from exc
@@ -275,4 +279,6 @@ class TppClient:
             "2.0",
         )
         value = self._return_value(response)
-        return value if isinstance(value, dict) else {}
+        if not isinstance(value, dict) or "showScheduleMap" not in value:
+            raise TppError("TaoPiaoPiao cinema schedule response was incomplete")
+        return value

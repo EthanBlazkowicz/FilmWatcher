@@ -92,6 +92,12 @@ class MovieStatusTests(unittest.TestCase):
         )
         self.assertTrue(status["on_sale"])
 
+    def test_string_false_has_schedule_is_not_on_sale(self):
+        status = movie_status(
+            make_movie(hasSchedule="false", availableScheduleCount="10")
+        )
+        self.assertFalse(status["on_sale"])
+
 
 class ResolveMovieTests(unittest.TestCase):
     def test_exact_name(self):
@@ -153,7 +159,7 @@ class EvaluateTests(unittest.TestCase):
         watch = Watch("w", "测试影片", "123456", notify_on={"movie_on_sale"})
         config = make_config([watch])
         state = {
-            "fingerprint": watch.fingerprint(config.date_window_days),
+            "fingerprint": watch.fingerprint(config.date_window_days, config.city.code),
             "movie_status": {"on_sale": False},
             "cinemas": {},
         }
@@ -167,7 +173,7 @@ class EvaluateTests(unittest.TestCase):
         watch = Watch("w", "测试影片", "123456", notify_on={"movie_on_sale"})
         config = make_config([watch])
         state = {
-            "fingerprint": watch.fingerprint(config.date_window_days),
+            "fingerprint": watch.fingerprint(config.date_window_days, config.city.code),
             "movie_status": {"on_sale": True},
             "cinemas": {},
         }
@@ -182,7 +188,7 @@ class EvaluateTests(unittest.TestCase):
         )
         config = make_config([watch])
         state = {
-            "fingerprint": watch.fingerprint(config.date_window_days),
+            "fingerprint": watch.fingerprint(config.date_window_days, config.city.code),
             "movie_status": {"on_sale": True},
             "cinemas": {"99999": {"schedule_ids": ["old"]}},
         }
@@ -200,7 +206,7 @@ class EvaluateTests(unittest.TestCase):
         watch = Watch("w", "测试影片", "123456", cinemas=[cinema], notify_on={"new_screening"})
         config = make_config([watch])
         state = {
-            "fingerprint": watch.fingerprint(config.date_window_days),
+            "fingerprint": watch.fingerprint(config.date_window_days, config.city.code),
             "movie_status": {"on_sale": True},
             "cinemas": {},
         }
@@ -244,6 +250,13 @@ class ScheduleTests(unittest.TestCase):
         config.align_to_clock = False
         at_0141 = datetime(2026, 12, 2, 1, 41, 0, tzinfo=timezone(timedelta(hours=8)))
         self.assertAlmostEqual(seconds_until_next_slot(config, at_0141), 1800, delta=0.01)
+
+    def test_city_is_part_of_fingerprint(self):
+        watch = Watch("w", "测试影片", "123456")
+        self.assertNotEqual(
+            watch.fingerprint(60, "310100"),
+            watch.fingerprint(60, "110100"),
+        )
 
 
 class NotificationTests(unittest.TestCase):
