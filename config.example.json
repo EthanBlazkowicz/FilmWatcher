@@ -10,6 +10,7 @@
   "hidden_upcoming": [],
   "interval_seconds": 1800,
   "jitter_seconds": 0,
+  "upcoming_refresh_minutes": 60,
   "date_window_days": 60,
   "platform": 2,
   "timezone": "Asia/Shanghai",

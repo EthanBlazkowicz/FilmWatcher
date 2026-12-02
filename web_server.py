@@ -27,7 +27,7 @@ import time
 import traceback
 import uuid
 from collections import deque
-from datetime import timedelta
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -65,6 +65,7 @@ LOG = logging.getLogger("tpp-web")
 WEB_DIR = Path(__file__).with_name("web")
 INDEX_HTML = WEB_DIR / "index.html"
 TIME_RE = re.compile(r"^\d{2}:\d{2}$")
+UPCOMING_CACHE_DAYS = 90
 
 
 def _iso_now(config: Config) -> str:
@@ -118,8 +119,12 @@ class WatcherService:
         self.logs: deque[str] = deque(maxlen=300)
         self._index_cache: tuple[float, dict[str, dict[str, Any]]] | None = None
         self._index_error_until = 0.0
-        self._upcoming_cache: tuple[float, list[dict[str, Any]]] | None = None
-        self._mobile_upcoming_cache: dict[tuple[str, int], tuple[float, list[dict[str, Any]]]] = {}
+        self._pc_upcoming_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._upcoming_cache_path = (
+            self.config.state_file.parent / "upcoming_cache.json"
+        )
+        self._upcoming_fetch_lock = threading.Lock()
+        self._upcoming_cache_data = self._load_upcoming_cache()
         self._cinema_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         handler = _LogBuffer(self.logs)
         handler.setFormatter(
@@ -138,6 +143,9 @@ class WatcherService:
 
     def _loop(self) -> None:
         while not self.stop_event.is_set():
+            # Refresh the upcoming-films cache on the watcher cadence, never on
+            # a page visit. A visit reads data/upcoming_cache.json instead.
+            self.refresh_upcoming_if_due()
             result = self.scan()
             if result.get("traffic"):
                 delay = 300 + random.uniform(0, 60)
@@ -160,8 +168,7 @@ class WatcherService:
             self.state = load_state(self.config.state_file)
             self._index_cache = None
             self._index_error_until = 0.0
-            self._upcoming_cache = None
-            self._mobile_upcoming_cache.clear()
+            self._pc_upcoming_cache = None
             self._cinema_cache.clear()
 
     # ------------------------------------------------------------------ file I/O
@@ -249,6 +256,132 @@ class WatcherService:
         }
 
     # ------------------------------------------------------------------ queries
+    def _load_upcoming_cache(self) -> dict[str, Any] | None:
+        path = self._upcoming_cache_path
+        if not path.exists():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            LOG.warning("Could not read upcoming cache %s: %s", path, exc)
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("films"), list):
+            LOG.warning("Upcoming cache %s has an invalid format", path)
+            return None
+        return data
+
+    def _upcoming_cache_due(self) -> bool:
+        cache = self._upcoming_cache_data
+        if not cache or str(cache.get("city_code")) != str(self.config.city.code):
+            return True
+        minutes = self.config.upcoming_refresh_minutes
+        if minutes <= 0:
+            return False
+        try:
+            fetched = datetime.fromisoformat(str(cache.get("fetched_at") or ""))
+        except (TypeError, ValueError):
+            return True
+        now = now_for(self.config)
+        if fetched.tzinfo is None:
+            fetched = fetched.replace(tzinfo=now.tzinfo)
+        return (now - fetched) >= timedelta(minutes=minutes)
+
+    def refresh_upcoming(self, force: bool = False) -> dict[str, Any]:
+        with self._upcoming_fetch_lock:
+            if not force and not self._upcoming_cache_due():
+                return self._upcoming_cache_data
+            with self.lock:
+                client = self.client
+                city_code = self.config.city.code
+                city_name = self.config.city.name
+                today = now_for(self.config).date()
+
+            films: list[dict[str, Any]] = []
+            source = "mobile"
+            try:
+                films = fetch_mobile_upcoming(
+                    client, city_code, UPCOMING_CACHE_DAYS, today=today
+                )
+            except (MobileUpcomingError, TppTrafficError) as exc:
+                LOG.warning(
+                    "Mobile upcoming list failed (%s); using PC show list", exc
+                )
+
+            if not films:
+                source = "pc"
+                with self.lock:
+                    fallback = filter_upcoming(
+                        self._pc_upcoming(),
+                        days=UPCOMING_CACHE_DAYS,
+                        today=today,
+                    )
+                    index = self._movie_index()
+                    for film in fallback:
+                        item = dict(film)
+                        movie = index.get(str(film.get("id")))
+                        if movie:
+                            status = movie_status(movie)
+                            item.update(
+                                {
+                                    "on_sale": status["on_sale"],
+                                    "available_schedule_count": status.get(
+                                        "available_schedule_count"
+                                    ),
+                                    "available_cinema_count": status.get(
+                                        "available_cinema_count"
+                                    ),
+                                    "show_marks": status.get("show_marks") or [],
+                                    "open_time": status.get("open_time") or "",
+                                }
+                            )
+                        else:
+                            item.update(
+                                {
+                                    "on_sale": None,
+                                    "available_schedule_count": None,
+                                    "available_cinema_count": None,
+                                    "show_marks": [],
+                                    "open_time": "",
+                                }
+                            )
+                        item["poster"] = high_quality_poster(item.get("poster", ""))
+                        item["want_count"] = None
+                        item["remark"] = ""
+                        item["notify_default"] = (
+                            "new_screening"
+                            if item.get("on_sale")
+                            else "movie_on_sale"
+                        )
+                        films.append(item)
+
+            if not films:
+                raise ShowlistError("Upcoming list is empty")
+
+            fetched_at = now_for(self.config)
+            cache = {
+                "version": 1,
+                "city_code": city_code,
+                "city_name": city_name,
+                "fetched_at": fetched_at.isoformat(),
+                "fetched_at_ts": int(fetched_at.timestamp()),
+                "source": source,
+                "films": films,
+            }
+            save_state(self._upcoming_cache_path, cache)
+            self._upcoming_cache_data = cache
+            LOG.info(
+                "Upcoming cache refreshed: %s films from %s", len(films), source
+            )
+            return cache
+
+    def refresh_upcoming_if_due(self) -> None:
+        if not self._upcoming_cache_due():
+            return
+        try:
+            self.refresh_upcoming(force=True)
+        except Exception as exc:  # noqa: BLE001 - automatic refresh must not kill the loop
+            LOG.warning("Upcoming cache refresh failed: %s", exc)
+
     def _movie_index(self) -> dict[str, dict[str, Any]]:
         now = time.monotonic()
         if self._index_cache and now - self._index_cache[0] < 600:
@@ -265,94 +398,56 @@ class WatcherService:
         self._index_cache = (now, index)
         return index
 
-    def _upcoming(self) -> list[dict[str, Any]]:
+    def _pc_upcoming(self) -> list[dict[str, Any]]:
         now = time.monotonic()
-        if self._upcoming_cache and now - self._upcoming_cache[0] < 600:
-            return self._upcoming_cache[1]
+        if self._pc_upcoming_cache and now - self._pc_upcoming_cache[0] < 600:
+            return self._pc_upcoming_cache[1]
         films = fetch_showlist(self.config.city.code)
-        self._upcoming_cache = (now, films)
+        self._pc_upcoming_cache = (now, films)
         return films
 
-    def upcoming(self, days: int = 30) -> list[dict[str, Any]]:
+    def upcoming(self, days: int = 30, refresh: bool = False) -> dict[str, Any]:
+        cache = self._upcoming_cache_data
+        error = ""
+        if refresh:
+            try:
+                cache = self.refresh_upcoming(force=True)
+            except (ShowlistError, TppError, TppTrafficError) as exc:
+                error = str(exc)
+        elif not cache or str(cache.get("city_code")) != str(self.config.city.code):
+            try:
+                cache = self.refresh_upcoming(force=True)
+            except (ShowlistError, TppError, TppTrafficError) as exc:
+                if not cache:
+                    raise
+                error = str(exc)
+
+        if not cache or str(cache.get("city_code")) != str(self.config.city.code):
+            raise ShowlistError(error or "Upcoming cache is unavailable")
+
         with self.lock:
-            key = (self.config.city.code, days)
-            cached = self._mobile_upcoming_cache.get(key)
-            if cached and time.monotonic() - cached[0] < 600:
-                return cached[1]
-            client = self.client
-            city_code = self.config.city.code
+            hidden = {str(item) for item in self.config.hidden_upcoming}
             today = now_for(self.config).date()
 
-        # The mobile list can take several paginated requests. Do not hold the
-        # service lock while waiting on the network; status/config requests must
-        # remain responsive.
-        films: list[dict[str, Any]] = []
-        try:
-            films = fetch_mobile_upcoming(
-                client, city_code, days, today=today
+        films = []
+        for film in filter_upcoming(cache["films"], days=days, today=today):
+            item = dict(film)
+            item["hidden"] = str(item.get("id")) in hidden
+            films.append(item)
+        films.sort(
+            key=lambda item: (
+                item.get("release_date") or "",
+                -(item.get("want_count") or 0),
+                item.get("name") or "",
             )
-        except (MobileUpcomingError, TppTrafficError) as exc:
-            LOG.warning("Mobile upcoming list failed (%s); using PC show list", exc)
-
-        with self.lock:
-            cached = self._mobile_upcoming_cache.get(key)
-            if cached and time.monotonic() - cached[0] < 600:
-                hidden = {str(item) for item in self.config.hidden_upcoming}
-                for film in cached[1]:
-                    film["hidden"] = str(film.get("id")) in hidden
-                return cached[1]
-
-            if not films:
-                fallback = filter_upcoming(self._upcoming(), days=days, today=today)
-                index = self._movie_index()
-                for film in fallback:
-                    item = dict(film)
-                    movie = index.get(str(film.get("id")))
-                    if movie:
-                        status = movie_status(movie)
-                        item.update(
-                            {
-                                "on_sale": status["on_sale"],
-                                "available_schedule_count": status.get(
-                                    "available_schedule_count"
-                                ),
-                                "available_cinema_count": status.get(
-                                    "available_cinema_count"
-                                ),
-                                "show_marks": status.get("show_marks") or [],
-                                "open_time": status.get("open_time") or "",
-                            }
-                        )
-                    else:
-                        item.update(
-                            {
-                                "on_sale": None,
-                                "available_schedule_count": None,
-                                "available_cinema_count": None,
-                                "show_marks": [],
-                                "open_time": "",
-                            }
-                        )
-                    item["poster"] = high_quality_poster(item.get("poster", ""))
-                    item["want_count"] = None
-                    item["remark"] = ""
-                    item["notify_default"] = (
-                        "new_screening" if item.get("on_sale") else "movie_on_sale"
-                    )
-                    films.append(item)
-
-            films.sort(
-                key=lambda item: (
-                    item.get("release_date") or "",
-                    -(item.get("want_count") or 0),
-                    item.get("name") or "",
-                )
-            )
-            hidden = {str(item) for item in self.config.hidden_upcoming}
-            for film in films:
-                film["hidden"] = str(film.get("id")) in hidden
-            self._mobile_upcoming_cache[key] = (time.monotonic(), films)
-            return films
+        )
+        return {
+            "films": films,
+            "fetched_at": cache.get("fetched_at") or "",
+            "from_cache": not refresh or bool(error),
+            "error": error,
+            "source": cache.get("source") or "",
+        }
 
     def search_movies(self, query: str = "") -> list[dict[str, Any]]:
         with self.lock:
@@ -379,7 +474,7 @@ class WatcherService:
                     }
                 )
             try:
-                for film in self._upcoming():
+                for film in self._pc_upcoming():
                     if film["id"] in seen:
                         continue
                     if needle and needle not in film["name"].lower():
@@ -461,6 +556,7 @@ class WatcherService:
                 },
                 "interval_seconds": self.config.interval_seconds,
                 "jitter_seconds": self.config.jitter_seconds,
+                "upcoming_refresh_minutes": self.config.upcoming_refresh_minutes,
                 "date_window_days": self.config.date_window_days,
                 "pushplus_token_set": bool(pushplus and pushplus.get("token")),
                 "providers": providers,
@@ -662,7 +758,12 @@ class WatcherService:
                     "lat": float(city.get("lat") or old_city.get("lat") or 0),
                     "lng": float(city.get("lng") or old_city.get("lng") or 0),
                 }
-            for key in ("interval_seconds", "jitter_seconds", "date_window_days"):
+            for key in (
+                "interval_seconds",
+                "jitter_seconds",
+                "upcoming_refresh_minutes",
+                "date_window_days",
+            ):
                 if key in payload and payload[key] not in (None, ""):
                     raw[key] = int(payload[key])
             token = str(payload.get("pushplus_token") or "").strip()
@@ -936,8 +1037,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, service.config_summary())
             elif path == "/api/upcoming":
                 days = int((query.get("days") or ["30"])[0])
-                days = max(1, min(days, 120))
-                self._send_json(200, {"ok": True, "films": service.upcoming(days)})
+                days = max(1, min(days, UPCOMING_CACHE_DAYS))
+                self._send_json(200, {"ok": True, **service.upcoming(days)})
             elif path == "/api/movies":
                 q = (query.get("q") or [""])[0][:200]
                 self._send_json(200, {"ok": True, "films": service.search_movies(q)})
@@ -967,6 +1068,12 @@ class Handler(BaseHTTPRequestHandler):
                     str(payload.get("id") or ""), _bool(payload.get("enabled"), True)
                 )
                 self._send_json(200, {"ok": True})
+            elif path == "/api/upcoming/refresh":
+                days = int(payload.get("days") or 30)
+                days = max(1, min(days, UPCOMING_CACHE_DAYS))
+                self._send_json(
+                    200, {"ok": True, **service.upcoming(days, refresh=True)}
+                )
             elif path == "/api/upcoming/hide":
                 service.hide_upcoming(
                     str(payload.get("id") or ""), _bool(payload.get("hidden"), True)

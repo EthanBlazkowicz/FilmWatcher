@@ -37,6 +37,8 @@ Like the mobile TaoPiaoPiao page, the main navigation is just two tabs:
 - **我的关注** — the films you are watching, grouped into 已开售 / 待开售 / 已暂停, with poster, cinema, schedule count, edit/pause/delete, and a **预览推送** button that shows the exact Markdown that will be sent.
 - **即将上映** — the mobile H5 “即将上映” list, grouped by release date (明天 / 后天 / 周几), with **监控** / **隐藏** buttons and filters for 已开售 / 未开售 and hidden films. The mobile CMS provides 320×320 posters, so the cards stay sharp.
 
+The upcoming list is cached in `data/upcoming_cache.json`. Opening or revisiting the tab reads that cache and never calls TaoPiaoPiao; use **刷新** for an immediate update. The watcher also refreshes the cache automatically every `upcoming_refresh_minutes` (default 60, `0` disables automatic refresh) as part of its scan loop.
+
 Settings and logs live behind the ⚙ and ☰ buttons in the header.
 
 Scans are aligned to wall-clock slots: with the default `interval_seconds: 1800`, they run at `00:00`, `00:30`, `01:00`… rather than 30 minutes after startup.
@@ -150,9 +152,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends tzdata \
 
 The compose file mounts the project directory at `/app`:
 
-- `./` → `/app` (code + `config.json` + `data/state.json`)
+- `./` → `/app` (code + `config.json` + `data/state.json` + `data/upcoming_cache.json`)
 
-This lets the web UI edit `config.json` and persist `data/state.json` across restarts. The image itself still excludes your config, state, and screenshots via `.dockerignore`.
+This lets the web UI edit `config.json` and persist `data/state.json` and the upcoming-films cache across restarts. The image itself still excludes your config, state, and screenshots via `.dockerignore`.
 
 The web UI is at `http://<router-ip>:8787/`. Changes made in the UI (watches, city, interval, PushPlus token) are written to `config.json` and reloaded automatically. Only `web.host` / `web.port` / `web.password` changes need a container restart:
 
@@ -327,6 +329,7 @@ Start with **PushPlus**. If you prefer a native iPhone notification, use **Bark*
   "interval_seconds": 1800,
   "jitter_seconds": 0,
   "align_to_clock": true,
+  "upcoming_refresh_minutes": 60,
   "date_window_days": 60,
   "platform": 2,
   "timezone": "Asia/Shanghai",
@@ -383,6 +386,7 @@ The array may be empty. The watcher idles quietly until you add a watch, and you
 - `interval_seconds`: default 1800 (30 minutes), minimum 60. 30 minutes is a safe default; do not hammer the gateway.
 - `jitter_seconds`: random extra delay each cycle; ignored when `align_to_clock` is true.
 - `align_to_clock`: default `true`. Scans at local wall-clock slots (`00:00`, `00:30`, `01:00`…) instead of “30 minutes after the previous scan”. Set to `false` to use `interval_seconds + jitter_seconds` after each cycle.
+- `upcoming_refresh_minutes`: default 60. How often the background watcher refreshes `data/upcoming_cache.json`. Set to `0` to refresh only when you click **刷新** in the web UI. Page visits always read the cache.
 - `date_window_days`: ignore schedules further out than this (default 60).
 - `platform`: TaoPiaoPiao H5 platform id; default `2`.
 - `timezone`: default `Asia/Shanghai`.

@@ -40,6 +40,7 @@
   .hidden { display: none !important; }
   .muted { color: var(--muted); }
   .hint { color: var(--muted); font-size: 12px; line-height: 1.6; }
+  .warn-text { color: var(--warn); }
 
   .topbar {
     position: sticky; top: 0; z-index: 20;
@@ -380,8 +381,9 @@
         <button id="upcomingRefresh" class="btn small">刷新</button>
       </div>
     </div>
+    <p class="hint" id="upcomingMeta"></p>
     <div id="upcomingGroups"></div>
-    <div id="upcomingEmpty" class="empty">正在加载即将上映影片…</div>
+    <div id="upcomingEmpty" class="empty">正在读取即将上映缓存…</div>
   </section>
 
   <section id="tab-settings" class="tab-panel">
@@ -407,6 +409,7 @@
         </div>
         <p class="hint">默认按整点/半点执行：00:00、00:30、01:00…；扫描本身耗时不会把后续时间往后推。</p>
         <label>排期范围（天）<input id="setWindow" type="number" min="1"></label>
+        <label>即将上映缓存自动刷新（分钟，0 = 仅手动）<input id="setUpcomingRefresh" type="number" min="0"></label>
         <button id="saveSettings" class="btn primary">保存设置</button>
       </div>
 
@@ -538,6 +541,10 @@ const state = {
   statusSeq: 0,
   upcomingSeq: 0,
   upcomingAbort: null,
+  upcomingLoaded: false,
+  upcomingFetchedAt: "",
+  upcomingSource: "",
+  upcomingCacheError: "",
   upcomingError: "",
   editing: null,
   selectedMovie: null,
@@ -699,7 +706,7 @@ function setTab(name) {
   $$(".tab").forEach((tab) => tab.classList.toggle("active", tab.dataset.tab === name));
   $$(".tab-panel").forEach((panel) => panel.classList.toggle("active", panel.id === `tab-${name}`));
   window.scrollTo({ top: 0, behavior: "smooth" });
-  if (name === "upcoming" && !state.upcoming.length) loadUpcoming();
+  if (name === "upcoming" && !state.upcomingLoaded) loadUpcoming();
 }
 
 function showSettings() {
@@ -841,37 +848,81 @@ function renderLogs() {
 }
 
 /* ---------------------------------------------------------------- upcoming */
-async function loadUpcoming() {
+async function loadUpcoming(refresh = false) {
   const seq = ++state.upcomingSeq;
   if (state.upcomingAbort) state.upcomingAbort.abort();
   const controller = new AbortController();
-  state.upcomingAbort = controller;
+  state.upcomingAbort = refresh ? null : controller;
   state.upcomingLoading = true;
   state.upcomingError = "";
-  $("#upcomingEmpty").classList.remove("hidden");
-  $("#upcomingEmpty").textContent = "正在加载即将上映影片…";
-  $("#upcomingGroups").innerHTML = "";
+  state.upcomingCacheError = "";
+  const refreshButton = $("#upcomingRefresh");
+  if (refresh) {
+    refreshButton.disabled = true;
+    refreshButton.textContent = "刷新中…";
+  }
+  if (!state.upcoming.length) {
+    $("#upcomingEmpty").classList.remove("hidden");
+    $("#upcomingEmpty").textContent = refresh
+      ? "正在刷新即将上映…"
+      : "正在读取即将上映缓存…";
+    $("#upcomingGroups").innerHTML = "";
+  }
   try {
-    const data = await api(`/api/upcoming?days=${state.upcomingDays}`, {
-      signal: controller.signal,
-    });
+    const data = refresh
+      ? await api("/api/upcoming/refresh", {
+          method: "POST",
+          body: JSON.stringify({ days: state.upcomingDays }),
+        })
+      : await api(`/api/upcoming?days=${state.upcomingDays}`, {
+          signal: controller.signal,
+        });
     if (seq !== state.upcomingSeq) return;
     state.upcoming = data.films || [];
+    state.upcomingLoaded = true;
+    state.upcomingFetchedAt = data.fetched_at || "";
+    state.upcomingSource = data.source || "";
+    state.upcomingCacheError = data.error || "";
     renderUpcoming();
+    if (data.error) toast(`刷新失败，继续显示缓存：${data.error}`, "bad");
   } catch (error) {
     if (error.name === "AbortError" || seq !== state.upcomingSeq) return;
-    state.upcoming = [];
-    state.upcomingError = error.message;
-    $("#upcomingGroups").innerHTML = "";
-    $("#upcomingEmpty").classList.remove("hidden");
-    $("#upcomingEmpty").textContent = error.message;
-    $("#showHiddenLabel").textContent = "显示已隐藏";
+    if (!refresh || !state.upcoming.length) {
+      state.upcoming = [];
+      state.upcomingLoaded = false;
+      state.upcomingError = error.message;
+      $("#upcomingGroups").innerHTML = "";
+      $("#upcomingEmpty").classList.remove("hidden");
+      $("#upcomingEmpty").textContent = error.message;
+      $("#showHiddenLabel").textContent = "显示已隐藏";
+    } else {
+      toast(`刷新失败，继续显示缓存：${error.message}`, "bad");
+      state.upcomingError = "";
+      renderUpcoming();
+    }
   } finally {
+    if (refresh) {
+      refreshButton.disabled = false;
+      refreshButton.textContent = "刷新";
+    }
     if (seq === state.upcomingSeq) state.upcomingLoading = false;
   }
 }
 
+function renderUpcomingMeta() {
+  const meta = $("#upcomingMeta");
+  const bits = [];
+  if (state.upcomingFetchedAt) bits.push(`缓存更新于 ${fmtTime(state.upcomingFetchedAt)}`);
+  if (state.upcomingSource) {
+    bits.push(state.upcomingSource === "pc" ? "PC 列表" : "手机端列表");
+  }
+  if (state.upcomingCacheError) bits.push(`刷新失败：${state.upcomingCacheError}`);
+  meta.textContent = bits.join(" · ");
+  meta.classList.toggle("warn-text", Boolean(state.upcomingCacheError));
+}
+
 function renderUpcoming() {
+  renderUpcomingMeta();
   if (state.upcomingError) {
     $("#upcomingGroups").innerHTML = "";
     $("#upcomingEmpty").classList.remove("hidden");
@@ -1289,6 +1340,7 @@ async function loadConfig() {
     $("#setInterval").value = data.interval_seconds || 180;
     $("#setJitter").value = data.jitter_seconds ?? 30;
     $("#setWindow").value = data.date_window_days || 60;
+    $("#setUpcomingRefresh").value = data.upcoming_refresh_minutes ?? 60;
     $("#pushState").textContent = data.pushplus_token_set
       ? "PushPlus 已配置。留空 Token 可保持不变。"
       : "PushPlus 尚未配置。";
@@ -1311,6 +1363,7 @@ async function saveSettings() {
     },
     interval_seconds: Number($("#setInterval").value) || 180,
     jitter_seconds: Number($("#setJitter").value) || 0,
+    upcoming_refresh_minutes: Number($("#setUpcomingRefresh").value) || 0,
     date_window_days: Number($("#setWindow").value) || 60,
   };
   try {
@@ -1432,7 +1485,7 @@ $$(".tab").forEach((tab) => {
 $("#addBtn").addEventListener("click", () => openWatchForm());
 $("#scanBtn").addEventListener("click", scanNow);
 $("#refreshBtn").addEventListener("click", loadStatus);
-$("#upcomingRefresh").addEventListener("click", loadUpcoming);
+$("#upcomingRefresh").addEventListener("click", () => loadUpcoming(true));
 $("#upcomingDays").addEventListener("change", (event) => {
   state.upcomingDays = Number(event.target.value) || 30;
   loadUpcoming();

@@ -99,6 +99,7 @@ class Config:
     interval_seconds: int = 1800
     jitter_seconds: int = 0
     align_to_clock: bool = True
+    upcoming_refresh_minutes: int = 60
     date_window_days: int = 60
     platform: int = 2
     timezone: str = "Asia/Shanghai"
@@ -279,6 +280,9 @@ def load_config(path: str | Path) -> Config:
         interval_seconds=interval,
         jitter_seconds=max(0, int(raw.get("jitter_seconds", 0))),
         align_to_clock=_truthy(raw.get("align_to_clock"), True),
+        upcoming_refresh_minutes=max(
+            0, int(raw.get("upcoming_refresh_minutes", 60))
+        ),
         date_window_days=max(1, int(raw.get("date_window_days", 60))),
         platform=int(raw.get("platform", 2)),
         timezone=str(raw.get("timezone", "Asia/Shanghai")),
