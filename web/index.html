@@ -268,6 +268,11 @@
   .chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .chip button { background: transparent; border: 0; color: var(--muted); padding: 0; font-size: 14px; }
   .chip.active { border-color: rgba(255,107,53,.55); background: rgba(255,107,53,.14); color: #ffd8c8; }
+  .chip:disabled { opacity: .45; cursor: not-allowed; }
+  .chip:disabled:hover { border-color: var(--border); background: #11151e; }
+  .chip button:disabled { opacity: .45; cursor: not-allowed; }
+  .chips.is-disabled .chip { opacity: .5; cursor: not-allowed; }
+  input:disabled, select:disabled { opacity: .5; cursor: not-allowed; }
   .results {
     max-height: 260px; overflow: auto;
     border: 1px solid var(--border); border-radius: 12px; background: #0f121a;
@@ -458,10 +463,11 @@
         <label>触发条件</label>
         <label class="check"><input type="checkbox" id="notifyOnSale"> 开始售票</label>
         <label class="check"><input type="checkbox" id="notifyNew"> 新增场次</label>
+        <p class="hint" id="watchFilterHint"></p>
       </div>
 
       <div class="field">
-        <label>格式筛选（留空 = 所有格式）</label>
+        <label>格式筛选（仅新增场次；留空 = 所有格式）</label>
         <div id="formatChips" class="chips"></div>
         <input id="formatExtra" placeholder="其他关键词，用逗号分隔，例如：激光, 杜比">
       </div>
@@ -808,8 +814,11 @@ function renderWatchRow(watch) {
   const triggers = watch.notify_on.map((item) =>
     badge(item === "movie_on_sale" ? "开售提醒" : "新增场次", item === "new_screening" ? "hot" : "")
   ).join("");
-  const formats = (watch.format_filter || []).map((item) => badge(item, "warn")).join("");
-  const cinemaText = (watch.cinemas || []).length
+  const cinemaFilterActive = watch.notify_on.includes("new_screening") && (watch.cinemas || []).length > 0;
+  const formats = cinemaFilterActive
+    ? (watch.format_filter || []).map((item) => badge(item, "warn")).join("")
+    : "";
+  const cinemaText = cinemaFilterActive
     ? watch.cinemas.map((c) => `${c.name || c.id}${c.schedule_count ? ` (${c.schedule_count})` : ""}`).join("、")
     : "全城";
   const counts = [];
@@ -1112,6 +1121,47 @@ function renderSelectedMovie() {
   });
 }
 
+function updateWatchFilterState() {
+  const wantsSale = $("#notifyOnSale").checked;
+  const wantsNew = $("#notifyNew").checked;
+  const hasCinemas = state.selectedCinemas.length > 0;
+  const scheduleFiltersEnabled = wantsNew && hasCinemas;
+
+  $("#cinemaSearch").disabled = !wantsNew;
+  $("#cinemaChips").classList.toggle("is-disabled", !wantsNew);
+  $("#cinemaChips").querySelectorAll(".remove-cinema").forEach((button) => {
+    button.disabled = !wantsNew;
+  });
+  if (!wantsNew && !$("#cinemaResults").classList.contains("hidden")) {
+    cancelSearch("cinema");
+  }
+
+  $("#formatChips").classList.toggle("is-disabled", !scheduleFiltersEnabled);
+  $("#formatChips").querySelectorAll("button").forEach((button) => {
+    button.disabled = !scheduleFiltersEnabled;
+  });
+  $("#formatExtra").disabled = !scheduleFiltersEnabled;
+  $("#timeAfter").disabled = !scheduleFiltersEnabled;
+  $("#timeBefore").disabled = !scheduleFiltersEnabled;
+  $("#onlySellable").disabled = !scheduleFiltersEnabled;
+
+  const hint = $("#watchFilterHint");
+  let text = "";
+  if (!wantsSale && !wantsNew) {
+    text = "请至少选择一个触发条件。";
+  } else if (!wantsNew) {
+    text = "当前只监控“开始售票”：按全城判断，影院、格式、时间和可售筛选不生效。勾选“新增场次”后可设置这些筛选。";
+  } else if (!hasCinemas) {
+    text = "“新增场次”未选择影院：按全城排期数量变化提醒；格式、时间和可售筛选需先选择影院。";
+  } else if (!wantsSale) {
+    text = "当前只监控“新增场次”：影院、格式、时间和可售筛选仅作用于该提醒。";
+  } else {
+    text = "“开始售票”按全城判断；影院、格式、时间和可售筛选仅作用于“新增场次”。";
+  }
+  hint.textContent = text;
+  hint.classList.toggle("warn-text", wantsSale && !wantsNew);
+}
+
 function renderCinemaChips() {
   const box = $("#cinemaChips");
   box.innerHTML = state.selectedCinemas.map((cinema, index) => `
@@ -1124,6 +1174,7 @@ function renderCinemaChips() {
       renderCinemaChips();
     });
   });
+  updateWatchFilterState();
 }
 
 function renderFormatChips() {
@@ -1138,6 +1189,7 @@ function renderFormatChips() {
       renderFormatChips();
     });
   });
+  updateWatchFilterState();
 }
 
 function searchContext(kind) {
@@ -1224,6 +1276,7 @@ const searchMovies = debounce(async (query) => {
 }, 260);
 
 const searchCinemas = debounce(async (query) => {
+  if (!$("#notifyNew").checked) return;
   const trimmed = query.trim();
   if (!trimmed) {
     cancelSearch("cinema");
@@ -1257,6 +1310,7 @@ const searchCinemas = debounce(async (query) => {
     box.classList.remove("hidden");
     box.querySelectorAll("[data-cinema-id]").forEach((row) => {
       row.addEventListener("click", () => {
+        if (!$("#notifyNew").checked) return;
         cancelSearch("cinema");
         const id = row.dataset.cinemaId;
         if (!state.selectedCinemas.some((item) => item.id === id)) {
@@ -1554,6 +1608,8 @@ $("#cinemaSearch").addEventListener("blur", () => {
   }, 300);
 });
 $("#modalSave").addEventListener("click", saveWatch);
+$("#notifyOnSale").addEventListener("change", updateWatchFilterState);
+$("#notifyNew").addEventListener("change", updateWatchFilterState);
 $("#modalClose").addEventListener("click", closeWatchForm);
 $("#modalCancel").addEventListener("click", closeWatchForm);
 $("#modal").addEventListener("click", (event) => { if (event.target.id === "modal") closeWatchForm(); });

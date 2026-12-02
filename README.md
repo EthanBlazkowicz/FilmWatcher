@@ -370,16 +370,16 @@ The array may be empty. The watcher idles quietly until you add a watch, and you
 - `movie.name`: exact title, or a distinctive substring.
 - `movie.id`: TaoPiaoPiao `showId` / `showid`. Strongly recommended; it avoids title ambiguity between a film and a similarly named sequel.
 - `movie.poster`: optional cached poster URL, filled automatically when you add a watch from the **即将上映** tab. It lets the card show a poster before the first scan. Leave it out if you are editing the config by hand.
-- `cinemas`: list of `{id, name}`. Empty list means “watch at city level”.
-  - For **new screening** alerts, put the cinemas you care about here.
-  - For **on-sale** alerts, an empty list is fine; the watcher only needs the city movie list.
+- `cinemas`: list of `{id, name}`. Only used by **new screening** alerts. If empty, `new_screening` falls back to city-level schedule-count changes; **on-sale** alerts always use the city movie list.
 - `notify_on`: any of:
-  - `movie_on_sale` — fire when the film goes from no schedules to on sale.
-  - `new_screening` — fire when a new schedule ID appears at a watched cinema.
-- `format_filter`: optional list of substrings matched against `showVersion + hallName`, case-insensitive. `["IMAX"]` matches “原版 IMAX2D” and “10号IMAX4K激光”. Empty list means all formats.
-- `time_after` / `time_before`: optional `HH:MM` filter on the show start time. `time_before` is exclusive.
-- `only_sellable`: default `true`; ignores closed/zero-seat schedules.
+  - `movie_on_sale` — fire when the film goes from no schedules to on sale. **City-wide only:** ignores `cinemas`, `format_filter`, `time_after`, `time_before`, and `only_sellable`.
+  - `new_screening` — fire when a new matching schedule ID appears at a watched cinema. With no cinemas, this falls back to city-level count growth and the schedule-level filters do not apply.
+- `format_filter`: optional list of substrings matched against `showVersion + hallName`, case-insensitive. `["IMAX"]` matches “原版 IMAX2D” and “10号IMAX4K激光”. Empty list means all formats. Only applied to `new_screening` schedules at selected cinemas; ignored by `movie_on_sale`.
+- `time_after` / `time_before`: optional `HH:MM` filter on the show start time. `time_before` is exclusive. Only applied to `new_screening` schedules at selected cinemas.
+- `only_sellable`: default `true`; ignores closed/zero-seat schedules. Only applied to `new_screening` schedules at selected cinemas.
 - `enabled`: default `true`.
+
+> In the web form, cinema/format/time/sellable controls are disabled unless **新增场次** is selected. Format/time/sellable also require at least one cinema. The watch card shows the effective scope: “全城” when those filters are not active.
 
 ### Global settings
 
