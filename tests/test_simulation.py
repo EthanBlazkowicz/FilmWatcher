@@ -78,7 +78,7 @@ class SimulationTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def _simulate(self):
+    def _simulate(self, send=False):
         with patch.object(
             web_server,
             "fetch_mobile_upcoming",
@@ -88,7 +88,7 @@ class SimulationTests(unittest.TestCase):
             "fetch_showlist",
             side_effect=AssertionError("simulation must not use the network"),
         ):
-            return self.service.simulate_watch("w")
+            return self.service.simulate_watch("w", send=send)
 
     def test_matching_imax_schedule_triggers_and_is_filtered(self):
         result = self._simulate()
@@ -111,6 +111,27 @@ class SimulationTests(unittest.TestCase):
 
         self.assertTrue(result["matched"])
         self.assertEqual(before, after)
+
+    def test_send_simulated_notification_uses_real_sender(self):
+        from notifier import NotifyResult
+
+        self.service.config.providers = [
+            {"type": "pushplus", "token": "test", "enabled": True}
+        ]
+        with patch.object(
+            web_server,
+            "send_all",
+            return_value=[NotifyResult("pushplus", True, "ok")],
+        ) as send:
+            result = self._simulate(send=True)
+
+        self.assertTrue(result["sent"])
+        self.assertEqual(result["send_results"][0]["provider"], "pushplus")
+        self.assertIn("已发送", result["note"])
+        sent_note = send.call_args.args[1]
+        self.assertTrue(sent_note.title.startswith("【测试】"))
+        self.assertIn("不会影响监控状态", sent_note.lines[0])
+        self.assertIn("模拟 IMAX", "\n".join(sent_note.lines))
 
     def test_simulation_can_run_before_first_scan(self):
         self.service.state = {"version": 1, "watches": {}}

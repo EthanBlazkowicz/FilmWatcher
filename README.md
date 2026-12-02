@@ -39,7 +39,7 @@ Like the mobile TaoPiaoPiao page, the main navigation is just two tabs:
 
 The upcoming list is cached in `data/upcoming_cache.json`. Opening or revisiting the tab reads that cache and never calls TaoPiaoPiao; use **刷新** for an immediate update. The watcher also refreshes the cache automatically every `upcoming_refresh_minutes` (default 60, `0` disables automatic refresh) as part of its scan loop.
 
-Each watch card has a **模拟触发** button. It runs the real matching, diff, and notification code against synthetic schedules held only in memory, including one matching and one deliberately non-matching schedule. It shows which schedules passed the cinema/format/time/sellable filters and the exact notification that would be sent. It does not contact TaoPiaoPiao, send a push, or modify `config.json`/`state.json`, so it is safe to use before a film goes on sale.
+Each watch card has a **模拟触发** button. It runs the real matching, diff, and notification code against synthetic schedules held only in memory, including one matching and one deliberately non-matching schedule. It shows which schedules passed the cinema/format/time/sellable filters and the exact notification that would be sent. By default it does not contact TaoPiaoPiao, send a push, or modify `config.json`/`state.json`. If you want to verify delivery too, use **发送测试通知** in the result dialog: it sends the same simulated content through your configured providers with a `【测试】` prefix, without changing any state.
 
 Settings and logs live behind the ⚙ and ☰ buttons in the header.
 

@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from notifier import send_all
+from notifier import Notification, send_all
 from tpp_api import TppClient, TppError, TppTrafficError
 from tpp_mobile import MobileUpcomingError, fetch_mobile_upcoming, poster_url
 from tpp_showlist import (
@@ -922,11 +922,14 @@ class WatcherService:
         )
         return [matching, regular]
 
-    def simulate_watch(self, watch_id: str) -> dict[str, Any]:
+    def simulate_watch(
+        self, watch_id: str, send: bool = False
+    ) -> dict[str, Any]:
         """Run the real matching/diff/notification pipeline against fake data.
 
-        This is intentionally side-effect free: no state writes, no push, and no
-        TaoPiaoPiao requests.
+        By default this is side-effect free: no state writes, no push, and no
+        TaoPiaoPiao requests. ``send=True`` explicitly sends the simulated
+        notification through the configured providers with a test prefix.
         """
         with self.lock:
             watch = next(
@@ -1023,6 +1026,7 @@ class WatcherService:
                 details.append("模拟：全城排期数量增加 1 场。")
 
             notification = None
+            note = None
             if events:
                 note = build_notification(events, watch, self.config)
                 notification = {
@@ -1067,7 +1071,7 @@ class WatcherService:
             else:
                 summary = "不会触发"
 
-            return {
+            result = {
                 "ok": True,
                 "summary": summary,
                 "details": details,
@@ -1100,10 +1104,40 @@ class WatcherService:
                 "baseline_assumed": previous_state is None,
                 "note": (
                     "使用与真实扫描相同的匹配/差分/通知代码；仅使用内存中的"
-                    "模拟场次，不会发送推送，不会修改 config.json/state.json，"
-                    "也不会访问淘票票。"
+                    "模拟场次，默认不发送推送，也不会修改 config.json/state.json "
+                    "或访问淘票票。需要时可点击下方按钮发送一条带【测试】标记的通知。"
                 ),
             }
+            providers = list(self.config.providers) if send else []
+
+        if send:
+            if note is None:
+                raise ValueError("模拟没有产生通知，无法发送")
+            if not providers:
+                raise ValueError("No push provider configured")
+            test_note = Notification(
+                title=f"【测试】{note.title}",
+                lines=[
+                    "这是一条模拟通知，用于验证推送链路；不会影响监控状态。",
+                    *note.lines,
+                ],
+                link=note.link,
+            )
+            send_results = send_all(providers, test_note)
+            result["sent"] = any(item.ok for item in send_results)
+            result["send_results"] = [
+                {
+                    "provider": item.provider,
+                    "ok": item.ok,
+                    "detail": item.detail,
+                }
+                for item in send_results
+            ]
+            if result["sent"]:
+                result["note"] += " 已发送一条带【测试】标记的通知。"
+            else:
+                result["note"] += " 测试通知发送失败，请查看发送结果或日志。"
+        return result
 
     def preview(self, watch_id: str) -> dict[str, Any]:
         with self.lock:
@@ -1364,7 +1398,12 @@ class Handler(BaseHTTPRequestHandler):
                 watch_id = str(payload.get("id") or "").strip()
                 if not watch_id:
                     raise ValueError("Missing watch id")
-                self._send_json(200, service.simulate_watch(watch_id))
+                self._send_json(
+                    200,
+                    service.simulate_watch(
+                        watch_id, send=_bool(payload.get("send"), False)
+                    ),
+                )
             elif path == "/api/watches/toggle":
                 service.toggle_watch(
                     str(payload.get("id") or ""), _bool(payload.get("enabled"), True)

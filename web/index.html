@@ -512,6 +512,9 @@
       <p class="hint" id="simNote"></p>
       <div id="simBox" class="preview-box"></div>
     </div>
+    <div class="modal-foot">
+      <button id="simSend" class="btn primary hidden">发送测试通知</button>
+    </div>
   </div>
 </div>
 
@@ -567,6 +570,7 @@ const state = {
   upcomingSource: "",
   upcomingCacheError: "",
   upcomingError: "",
+  simWatchId: null,
   editing: null,
   selectedMovie: null,
   selectedCinemas: [],
@@ -1404,6 +1408,7 @@ async function simulateWatch(id) {
       method: "POST",
       body: JSON.stringify({ id }),
     });
+    state.simWatchId = id;
     $("#simIntro").textContent = data.summary || "模拟完成";
     $("#simDetails").textContent = (data.details || []).join("\n");
     $("#simNote").textContent = data.note || "";
@@ -1414,9 +1419,42 @@ async function simulateWatch(id) {
       $("#simBox").classList.add("hidden");
       $("#simBox").textContent = "";
     }
+    const sendButton = $("#simSend");
+    sendButton.classList.toggle("hidden", !data.notification);
+    sendButton.disabled = false;
+    sendButton.textContent = "发送测试通知";
     $("#simModal").classList.remove("hidden");
   } catch (error) {
     toast(error.message, "bad");
+  }
+}
+
+async function sendSimulatedNotification() {
+  const id = state.simWatchId;
+  if (!id) return;
+  const proceed = await confirmDialog({
+    title: "发送测试通知",
+    message: "会通过已配置的推送渠道真实发送一条带【测试】标记的通知；不会修改监控状态。继续吗？",
+    confirmText: "发送",
+  });
+  if (!proceed) return;
+  const button = $("#simSend");
+  button.disabled = true;
+  button.textContent = "发送中…";
+  try {
+    const data = await api("/api/watches/simulate", {
+      method: "POST",
+      body: JSON.stringify({ id, send: true }),
+    });
+    const results = data.send_results || [];
+    const ok = results.some((item) => item.ok);
+    toast(ok ? "测试通知已发送" : "测试通知发送失败，请查看日志", ok ? "ok" : "bad");
+    $("#simNote").textContent = data.note || $("#simNote").textContent;
+  } catch (error) {
+    toast(error.message, "bad");
+  } finally {
+    button.disabled = false;
+    button.textContent = "发送测试通知";
   }
 }
 
@@ -1659,6 +1697,7 @@ $("#previewModal").addEventListener("click", (event) => {
   if (event.target.id === "previewModal") $("#previewModal").classList.add("hidden");
 });
 $("#simClose").addEventListener("click", () => $("#simModal").classList.add("hidden"));
+$("#simSend").addEventListener("click", sendSimulatedNotification);
 $("#simModal").addEventListener("click", (event) => {
   if (event.target.id === "simModal") $("#simModal").classList.add("hidden");
 });
