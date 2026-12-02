@@ -39,6 +39,8 @@ Like the mobile TaoPiaoPiao page, the main navigation is just two tabs:
 
 The upcoming list is cached in `data/upcoming_cache.json`. Opening or revisiting the tab reads that cache and never calls TaoPiaoPiao; use **刷新** for an immediate update. The watcher also refreshes the cache automatically every `upcoming_refresh_minutes` (default 60, `0` disables automatic refresh) as part of its scan loop.
 
+Each watch card has a **模拟触发** button. It runs the real matching, diff, and notification code against synthetic schedules held only in memory, including one matching and one deliberately non-matching schedule. It shows which schedules passed the cinema/format/time/sellable filters and the exact notification that would be sent. It does not contact TaoPiaoPiao, send a push, or modify `config.json`/`state.json`, so it is safe to use before a film goes on sale.
+
 Settings and logs live behind the ⚙ and ☰ buttons in the header.
 
 Scans are aligned to wall-clock slots: with the default `interval_seconds: 1800`, they run at `00:00`, `00:30`, `01:00`… rather than 30 minutes after startup.

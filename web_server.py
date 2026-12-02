@@ -49,7 +49,9 @@ from tpp_watcher import (
     Event,
     _run_cycle,
     build_movie_index,
+    build_notification,
     build_test_notification,
+    evaluate_watch,
     extract_schedules,
     format_counts,
     load_config,
@@ -87,6 +89,19 @@ def _valid_hhmm(value: str) -> bool:
         return 0 <= hour < 24 and 0 <= minute < 60
     except (TypeError, ValueError):
         return False
+
+
+def _minutes_from_hhmm(value: str | None, fallback: int) -> int:
+    try:
+        hour, minute = str(value).split(":", 1)
+        return int(hour) * 60 + int(minute)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _hhmm_from_minutes(minutes: int) -> str:
+    minutes = max(0, min(minutes, 23 * 60 + 59))
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
 class _LogBuffer(logging.Handler):
@@ -810,6 +825,286 @@ class WatcherService:
             for result in results
         ]
 
+    def _simulation_state(
+        self, watch: Any, state_watch: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """Deep-copy the baseline so a simulation can never mutate live state."""
+        sim_state = json.loads(json.dumps(state_watch or {}))
+        sim_state["fingerprint"] = watch.fingerprint(
+            self.config.date_window_days, self.config.city.code
+        )
+        movie_state = dict(sim_state.get("movie_status") or {})
+        movie_state["id"] = watch.movie_id
+        movie_state.setdefault("on_sale", False)
+        if not isinstance(movie_state.get("available_schedule_count"), int):
+            movie_state["available_schedule_count"] = 0
+        if not isinstance(movie_state.get("available_cinema_count"), int):
+            movie_state["available_cinema_count"] = 0
+        sim_state["movie_status"] = movie_state
+        cinemas = dict(sim_state.get("cinemas") or {})
+        for cinema in watch.cinemas:
+            entry = dict(cinemas.get(cinema.id) or {})
+            if not isinstance(entry.get("schedule_ids"), list):
+                entry["schedule_ids"] = []
+            cinemas[cinema.id] = entry
+        sim_state["cinemas"] = cinemas
+        return sim_state
+
+    def _simulation_movie(
+        self, watch: Any, movie_state: dict[str, Any], now: datetime
+    ) -> dict[str, Any]:
+        old_count = movie_state.get("available_schedule_count")
+        old_cinema_count = movie_state.get("available_cinema_count")
+        count = old_count + 1 if isinstance(old_count, int) else 1
+        cinema_count = (
+            old_cinema_count + 1 if isinstance(old_cinema_count, int) else 1
+        )
+        return {
+            "id": watch.movie_id,
+            "showName": watch.movie_name or "模拟影片",
+            "hasSchedule": True,
+            "availableScheduleCount": max(1, count),
+            "availableCinemaCount": max(1, cinema_count),
+            "openTime": movie_state.get("open_time") or now.date().isoformat(),
+            "soldType": movie_state.get("sold_type") or "PRE",
+            "showMarks": movie_state.get("show_marks") or [],
+            "poster": "",
+        }
+
+    def _simulated_schedule_rows(
+        self, watch: Any, now: datetime
+    ) -> list[dict[str, Any]]:
+        """Build one matching and one non-matching fake screening."""
+        start = 19 * 60
+        after = _minutes_from_hhmm(watch.time_after, 0)
+        before = _minutes_from_hhmm(watch.time_before, 24 * 60)
+        if start < after:
+            start = after
+        if start >= before:
+            start = max(after, before - 60)
+        if start >= before:
+            start = after
+        end = start + 120
+        day = (now + timedelta(days=1)).date().isoformat()
+        match_term = watch.format_filter[0] if watch.format_filter else "IMAX"
+
+        def row(schedule_id: str, hall: str, version: str) -> dict[str, Any]:
+            return {
+                "scheduleId": schedule_id,
+                "showTime": f"{day} {_hhmm_from_minutes(start)}:00",
+                "openTime": _hhmm_from_minutes(start),
+                "closeTime": _hhmm_from_minutes(end),
+                "hallName": hall,
+                "showVersion": version,
+                "tradePrice": 9900,
+                "sellFlag": 0,
+                "zeroSchedule": False,
+            }
+
+        matching = row(
+            f"sim-{uuid.uuid4().hex[:10]}",
+            f"模拟 {match_term} 厅",
+            f"原版 {match_term} 2D",
+        )
+
+        # Make the second screening deliberately fail the format filter when
+        # possible, so the simulation visibly proves that filtering happens.
+        nonmatching_version = "普通 2D"
+        for _ in range(10):
+            haystack = f"{nonmatching_version} 1号厅".lower()
+            if not any(
+                str(item).lower() in haystack for item in watch.format_filter
+            ):
+                break
+            nonmatching_version = f"X-{uuid.uuid4().hex[:6]}"
+        regular = row(
+            f"sim-{uuid.uuid4().hex[:10]}", "1号厅", nonmatching_version
+        )
+        return [matching, regular]
+
+    def simulate_watch(self, watch_id: str) -> dict[str, Any]:
+        """Run the real matching/diff/notification pipeline against fake data.
+
+        This is intentionally side-effect free: no state writes, no push, and no
+        TaoPiaoPiao requests.
+        """
+        with self.lock:
+            watch = next(
+                (item for item in self.config.watches if item.id == watch_id), None
+            )
+            if watch is None:
+                raise ValueError("Watch not found")
+            now = now_for(self.config)
+            previous_state = self.state["watches"].get(watch.id)
+            sim_state = self._simulation_state(watch, previous_state)
+            movie_state = sim_state["movie_status"]
+            fake_movie = self._simulation_movie(watch, movie_state, now)
+            cinema = watch.cinemas[0] if watch.cinemas else None
+            raw_rows: list[dict[str, Any]] = []
+            cinema_data: dict[str, dict[str, Any]] = {}
+            matching: list[dict[str, Any]] = []
+            filtered: list[dict[str, Any]] = []
+
+            if "new_screening" in watch.notify_on and cinema:
+                raw_rows = self._simulated_schedule_rows(watch, now)
+                cinema_data[cinema.id] = {
+                    "showScheduleMap": {
+                        watch.movie_id: [{"scheduleVos": raw_rows}]
+                    }
+                }
+                matching = extract_schedules(
+                    cinema_data[cinema.id],
+                    watch.movie_id,
+                    watch,
+                    now,
+                    self.config.date_window_days,
+                )
+                matched_ids = {item["schedule_id"] for item in matching}
+                filtered = [
+                    row
+                    for row in raw_rows
+                    if str(row.get("scheduleId")) not in matched_ids
+                ]
+
+            events, _, was_baseline = evaluate_watch(
+                watch, fake_movie, sim_state, cinema_data, self.config, now
+            )
+            labels = {
+                "movie_on_sale": "开始售票",
+                "new_screening": "新增场次",
+                "new_city_screenings": "全城新增排期",
+            }
+            event_kinds = [event.kind for event in events]
+            details = [
+                f"影片：{watch.movie_name or watch.movie_id}",
+                "触发条件："
+                + "、".join(
+                    labels.get(item, item) for item in sorted(watch.notify_on)
+                ),
+                (
+                    "当前基线：已开售。"
+                    if movie_state.get("on_sale") is True
+                    else "当前基线：未开售。"
+                ),
+            ]
+            if previous_state is None:
+                details.append("当前还没有扫描基线；模拟按空基线运行。")
+            if cinema and "new_screening" in watch.notify_on:
+                details.append(f"模拟影院：{cinema.name or cinema.id}")
+            if "movie_on_sale" in watch.notify_on:
+                if "new_screening" not in watch.notify_on:
+                    details.append(
+                        "当前只监控“开始售票”；影院和格式筛选不参与。"
+                        "要验证 IMAX + 指定影院，请勾选“新增场次”。"
+                    )
+                if movie_state.get("on_sale"):
+                    details.append(
+                        "当前基线已是“已开售”，开始售票不会重复触发。"
+                    )
+                else:
+                    details.append(
+                        "模拟：影片状态变为已开售（开始售票按全城判断）。"
+                    )
+            if raw_rows:
+                details.append(
+                    f"模拟场次：{len(raw_rows)} 场，"
+                    f"{len(matching)} 场通过当前影院/格式/时间/可售筛选。"
+                )
+                for item in matching[:5]:
+                    details.append(f"  ✓ {schedule_line(item)}")
+                for row in filtered[:5]:
+                    details.append(
+                        "  ✕ "
+                        f"{row.get('showTime') or ''} · "
+                        f"{row.get('hallName') or ''} · "
+                        f"{row.get('showVersion') or ''}"
+                    )
+            elif "new_screening" in watch.notify_on:
+                details.append("模拟：全城排期数量增加 1 场。")
+
+            notification = None
+            if events:
+                note = build_notification(events, watch, self.config)
+                notification = {
+                    "title": note.title,
+                    "markdown": note.markdown(),
+                    "html": note.html(),
+                    "plain": note.plain(),
+                }
+                details.append(
+                    "结果：会触发 "
+                    + "、".join(
+                        labels.get(kind, kind)
+                        for kind in dict.fromkeys(event_kinds)
+                    )
+                )
+            else:
+                details.append("结果：不会触发")
+                if was_baseline:
+                    details.append("原因：当前 watch 仍处于首次基线。")
+                elif raw_rows and not matching:
+                    details.append(
+                        "原因：模拟场次没有通过格式/时间/可售筛选。"
+                    )
+
+            event_payload = [
+                {
+                    "kind": event.kind,
+                    "cinema": event.cinema.name if event.cinema else "",
+                    "schedules": [
+                        schedule_line(item) for item in event.schedules
+                    ],
+                }
+                for event in events
+            ]
+            if events:
+                summary = "会触发：" + "、".join(
+                    labels.get(kind, kind)
+                    for kind in dict.fromkeys(event_kinds)
+                )
+            elif raw_rows and not matching:
+                summary = "不会触发：模拟场次没有通过当前筛选"
+            else:
+                summary = "不会触发"
+
+            return {
+                "ok": True,
+                "summary": summary,
+                "details": details,
+                "events": event_payload,
+                "matched": bool(events),
+                "notification": notification,
+                "cinema": (
+                    {"id": cinema.id, "name": cinema.name}
+                    if cinema and "new_screening" in watch.notify_on
+                    else None
+                ),
+                "format_filter": list(watch.format_filter),
+                "notify_on": sorted(watch.notify_on),
+                "simulated_schedules": len(raw_rows),
+                "matched_schedules": [
+                    schedule_line(item) for item in matching
+                ],
+                "filtered_schedules": [
+                    " · ".join(
+                        part
+                        for part in (
+                            str(row.get("showTime") or ""),
+                            str(row.get("hallName") or ""),
+                            str(row.get("showVersion") or ""),
+                        )
+                        if part
+                    )
+                    for row in filtered
+                ],
+                "baseline_assumed": previous_state is None,
+                "note": (
+                    "使用与真实扫描相同的匹配/差分/通知代码；仅使用内存中的"
+                    "模拟场次，不会发送推送，不会修改 config.json/state.json，"
+                    "也不会访问淘票票。"
+                ),
+            }
+
     def preview(self, watch_id: str) -> dict[str, Any]:
         with self.lock:
             watch = next(
@@ -1065,6 +1360,11 @@ class Handler(BaseHTTPRequestHandler):
             payload = self._read_json()
             if path == "/api/watches":
                 self._send_json(200, {"ok": True, "watch": service.save_watch(payload)})
+            elif path == "/api/watches/simulate":
+                watch_id = str(payload.get("id") or "").strip()
+                if not watch_id:
+                    raise ValueError("Missing watch id")
+                self._send_json(200, service.simulate_watch(watch_id))
             elif path == "/api/watches/toggle":
                 service.toggle_watch(
                     str(payload.get("id") or ""), _bool(payload.get("enabled"), True)

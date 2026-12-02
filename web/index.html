@@ -500,6 +500,21 @@
   </div>
 </div>
 
+<div id="simModal" class="modal hidden">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>模拟触发</h2>
+      <button id="simClose" class="icon-btn">✕</button>
+    </div>
+    <div class="modal-body">
+      <p class="hint" id="simIntro"></p>
+      <div id="simDetails" class="preview-box"></div>
+      <p class="hint" id="simNote"></p>
+      <div id="simBox" class="preview-box"></div>
+    </div>
+  </div>
+</div>
+
 <div id="logsModal" class="modal hidden">
   <div class="modal-card">
     <div class="modal-head">
@@ -843,6 +858,7 @@ function renderWatchRow(watch) {
         <div class="watch-actions-row">
           <button class="btn" data-act="edit" data-id="${esc(watch.id)}">编辑</button>
           <button class="btn" data-act="preview" data-id="${esc(watch.id)}">预览推送</button>
+          <button class="btn" data-act="simulate" data-id="${esc(watch.id)}">模拟触发</button>
           <button class="btn" data-act="toggle" data-id="${esc(watch.id)}" data-enabled="${watch.enabled ? "1" : "0"}">${watch.enabled ? "暂停" : "启用"}</button>
           <button class="btn danger" data-act="delete" data-id="${esc(watch.id)}">删除</button>
         </div>
@@ -1382,6 +1398,28 @@ async function previewWatch(id) {
   }
 }
 
+async function simulateWatch(id) {
+  try {
+    const data = await api("/api/watches/simulate", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    });
+    $("#simIntro").textContent = data.summary || "模拟完成";
+    $("#simDetails").textContent = (data.details || []).join("\n");
+    $("#simNote").textContent = data.note || "";
+    if (data.notification) {
+      $("#simBox").classList.remove("hidden");
+      $("#simBox").textContent = data.notification.markdown || data.notification.plain || "";
+    } else {
+      $("#simBox").classList.add("hidden");
+      $("#simBox").textContent = "";
+    }
+    $("#simModal").classList.remove("hidden");
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
 /* ---------------------------------------------------------------- settings */
 async function loadConfig() {
   try {
@@ -1563,6 +1601,8 @@ $("#watchGroups").addEventListener("click", (event) => {
     if (watch) openWatchForm(watch);
   } else if (button.dataset.act === "preview") {
     previewWatch(id);
+  } else if (button.dataset.act === "simulate") {
+    simulateWatch(id);
   } else if (button.dataset.act === "toggle") {
     toggleWatch(id, button.dataset.enabled === "0");
   } else if (button.dataset.act === "delete") {
@@ -1618,6 +1658,10 @@ $("#previewClose").addEventListener("click", () => $("#previewModal").classList.
 $("#previewModal").addEventListener("click", (event) => {
   if (event.target.id === "previewModal") $("#previewModal").classList.add("hidden");
 });
+$("#simClose").addEventListener("click", () => $("#simModal").classList.add("hidden"));
+$("#simModal").addEventListener("click", (event) => {
+  if (event.target.id === "simModal") $("#simModal").classList.add("hidden");
+});
 
 $("#logsBtn").addEventListener("click", () => {
   renderLogs();
@@ -1637,6 +1681,7 @@ document.addEventListener("keydown", (event) => {
   if (!$("#confirmModal").classList.contains("hidden")) return;
   closeWatchForm();
   $("#previewModal").classList.add("hidden");
+  $("#simModal").classList.add("hidden");
   $("#logsModal").classList.add("hidden");
 });
 
