@@ -378,7 +378,9 @@ class WatcherService:
         if not self._upcoming_cache_due():
             return
         try:
-            self.refresh_upcoming(force=True)
+            # refresh_upcoming re-checks under its lock, so two startup paths
+            # cannot fetch the same cache twice.
+            self.refresh_upcoming()
         except Exception as exc:  # noqa: BLE001 - automatic refresh must not kill the loop
             LOG.warning("Upcoming cache refresh failed: %s", exc)
 
@@ -416,7 +418,7 @@ class WatcherService:
                 error = str(exc)
         elif not cache or str(cache.get("city_code")) != str(self.config.city.code):
             try:
-                cache = self.refresh_upcoming(force=True)
+                cache = self.refresh_upcoming()
             except (ShowlistError, TppError, TppTrafficError) as exc:
                 if not cache:
                     raise
