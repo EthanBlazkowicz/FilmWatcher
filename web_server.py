@@ -27,6 +27,7 @@ import time
 import traceback
 import uuid
 from collections import deque
+from dataclasses import replace
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -58,6 +59,7 @@ from tpp_watcher import (
     load_state,
     movie_status,
     now_for,
+    resolve_movie_with_detail,
     save_state,
     schedule_line,
     seconds_until_next_slot,
@@ -1139,6 +1141,156 @@ class WatcherService:
                 result["note"] += " 测试通知发送失败，请查看发送结果或日志。"
         return result
 
+    def test_on_sale_transition(
+        self, watch_id: str, send: bool = False
+    ) -> dict[str, Any]:
+        """Test the real false->true on-sale branch against live TaoPiaoPiao data.
+
+        The current movie status is real; only the previous baseline is treated
+        as "not on sale". Live state is never modified.
+        """
+        with self.lock:
+            watch = next(
+                (item for item in self.config.watches if item.id == watch_id), None
+            )
+            if watch is None:
+                raise ValueError("Watch not found")
+            client = self.client
+            config = self.config
+            now = now_for(config)
+
+        index = build_movie_index(client, config.city.code)
+        movie = resolve_movie_with_detail(client, watch, index)
+        if movie is None:
+            return {
+                "ok": True,
+                "testable": False,
+                "sent": False,
+                "summary": "没有在淘票票找到这部影片",
+                "details": [
+                    f"影片：{watch.movie_name or watch.movie_id}",
+                    "无法读取当前开售状态。",
+                ],
+                "notification": None,
+            }
+
+        status = movie_status(movie)
+        if not status["on_sale"]:
+            return {
+                "ok": True,
+                "testable": False,
+                "sent": False,
+                "summary": "该影片当前还没有开售",
+                "details": [
+                    f"影片：{status.get('name') or watch.movie_name}",
+                    "淘票票当前状态：未开售。",
+                    "真实开售转换测试需要一部当前已开售的影片。",
+                    "对新片可以先用“发送模拟通知”；等真正开售后可再用本测试。",
+                ],
+                "notification": None,
+            }
+
+        test_watch = replace(
+            watch, notify_on={"movie_on_sale"}, cinemas=[]
+        )
+        previous_state = {
+            "fingerprint": test_watch.fingerprint(
+                config.date_window_days, config.city.code
+            ),
+            "movie_status": {
+                "id": status["id"],
+                "on_sale": False,
+                "available_schedule_count": 0,
+                "available_cinema_count": 0,
+            },
+            "cinemas": {},
+            "last_check": "",
+        }
+        events, _, was_baseline = evaluate_watch(
+            test_watch, movie, previous_state, {}, config, now
+        )
+        if was_baseline or not events:
+            return {
+                "ok": True,
+                "testable": True,
+                "sent": False,
+                "summary": "没有产生开始售票事件",
+                "details": [
+                    f"影片：{status.get('name') or watch.movie_name}",
+                    "淘票票当前状态：已开售。",
+                    "测试没有产生事件，请查看运行日志。",
+                ],
+                "notification": None,
+            }
+
+        note = build_notification(events, test_watch, config)
+        notification = {
+            "title": note.title,
+            "markdown": note.markdown(),
+            "html": note.html(),
+            "plain": note.plain(),
+        }
+        bits = []
+        if status.get("available_schedule_count") is not None:
+            bits.append(f"{format_counts(status['available_schedule_count'])} 场")
+        if status.get("available_cinema_count") is not None:
+            bits.append(f"{format_counts(status['available_cinema_count'])} 家影院")
+        details = [
+            f"影片：{status.get('name') or watch.movie_name}",
+            "淘票票当前状态：已开售。",
+            "测试基线：上一轮“未开售”。",
+            "转换检测：未开售 → 已开售。",
+            *([f"当前排期：{' / '.join(bits)}"] if bits else []),
+            "结果：产生开始售票事件。",
+        ]
+        result = {
+            "ok": True,
+            "testable": True,
+            "sent": False,
+            "summary": "检测到真实开售转换",
+            "details": details,
+            "notification": notification,
+            "events": [
+                {"kind": event.kind, "cinema": "", "schedules": []}
+                for event in events
+            ],
+            "baseline_assumed": False,
+            "note": (
+                "当前开售状态来自淘票票实时数据；仅把上一轮基线设为"
+                "“未开售”来验证转换逻辑。不会修改监控状态。"
+            ),
+        }
+        if not send:
+            return result
+
+        providers = list(config.providers)
+        if not providers:
+            raise ValueError("No push provider configured")
+        test_note = Notification(
+            title=f"【测试】{note.title}",
+            lines=[
+                "这是一条真实开售状态转换测试；淘票票当前确实已开售。"
+                "不会修改监控状态。",
+                *note.lines,
+            ],
+            link=note.link,
+        )
+        send_results = send_all(providers, test_note)
+        result["sent"] = any(item.ok for item in send_results)
+        result["send_results"] = [
+            {
+                "provider": item.provider,
+                "ok": item.ok,
+                "detail": item.detail,
+            }
+            for item in send_results
+        ]
+        if result["sent"]:
+            result["note"] += " 已发送一条带【测试】标记的通知。"
+        else:
+            result["note"] += " 测试通知发送失败，请查看发送结果或日志。"
+        return result
+
     def preview(self, watch_id: str) -> dict[str, Any]:
         with self.lock:
             watch = next(
@@ -1401,6 +1553,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(
                     200,
                     service.simulate_watch(
+                        watch_id, send=_bool(payload.get("send"), False)
+                    ),
+                )
+            elif path == "/api/watches/test-onsale":
+                watch_id = str(payload.get("id") or "").strip()
+                if not watch_id:
+                    raise ValueError("Missing watch id")
+                self._send_json(
+                    200,
+                    service.test_on_sale_transition(
                         watch_id, send=_bool(payload.get("send"), False)
                     ),
                 )

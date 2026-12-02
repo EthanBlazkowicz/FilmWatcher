@@ -153,6 +153,58 @@ class SimulationTests(unittest.TestCase):
         self.assertIn("开始售票", result["summary"])
         self.assertIn("开始售票", result["notification"]["title"])
 
+    def _movie(self, on_sale):
+        return {
+            "id": "555",
+            "showName": "未来影片",
+            "hasSchedule": on_sale,
+            "availableScheduleCount": 12 if on_sale else 0,
+            "availableCinemaCount": 4 if on_sale else 0,
+            "openTime": "2026-12-16",
+            "soldType": "PRE",
+            "showMarks": ["IMAX"],
+        }
+
+    def test_real_on_sale_transition_requires_an_on_sale_film(self):
+        with patch.object(
+            web_server,
+            "build_movie_index",
+            return_value={"555": self._movie(on_sale=False)},
+        ):
+            result = self.service.test_on_sale_transition("w", send=True)
+
+        self.assertFalse(result["testable"])
+        self.assertFalse(result["sent"])
+        self.assertIn("还没有开售", result["summary"])
+
+    def test_real_on_sale_transition_sends_real_status_notification(self):
+        from notifier import NotifyResult
+
+        self.service.config.providers = [
+            {"type": "pushplus", "token": "test", "enabled": True}
+        ]
+        before = self.state_path.read_bytes()
+        with patch.object(
+            web_server,
+            "build_movie_index",
+            return_value={"555": self._movie(on_sale=True)},
+        ), patch.object(
+            web_server,
+            "send_all",
+            return_value=[NotifyResult("pushplus", True, "ok")],
+        ) as send:
+            result = self.service.test_on_sale_transition("w", send=True)
+        after = self.state_path.read_bytes()
+
+        self.assertTrue(result["testable"])
+        self.assertTrue(result["sent"])
+        self.assertEqual(before, after)
+        self.assertIn("未开售 → 已开售", "\n".join(result["details"]))
+        sent_note = send.call_args.args[1]
+        self.assertTrue(sent_note.title.startswith("【测试】"))
+        self.assertIn("开始售票", sent_note.title)
+        self.assertIn("真实开售状态转换测试", sent_note.lines[0])
+
     def test_city_level_new_screening_simulation(self):
         watch = self.service.config.watches[0]
         watch.cinemas = []

@@ -513,7 +513,8 @@
       <div id="simBox" class="preview-box"></div>
     </div>
     <div class="modal-foot">
-      <button id="simSend" class="btn primary hidden">发送测试通知</button>
+      <button id="simRealTest" class="btn" title="需要影片当前已在淘票票开售">测试真实开售</button>
+      <button id="simSend" class="btn primary hidden">发送模拟通知</button>
     </div>
   </div>
 </div>
@@ -1422,7 +1423,7 @@ async function simulateWatch(id) {
     const sendButton = $("#simSend");
     sendButton.classList.toggle("hidden", !data.notification);
     sendButton.disabled = false;
-    sendButton.textContent = "发送测试通知";
+    sendButton.textContent = "发送模拟通知";
     $("#simModal").classList.remove("hidden");
   } catch (error) {
     toast(error.message, "bad");
@@ -1454,7 +1455,50 @@ async function sendSimulatedNotification() {
     toast(error.message, "bad");
   } finally {
     button.disabled = false;
-    button.textContent = "发送测试通知";
+    button.textContent = "发送模拟通知";
+  }
+}
+
+async function testRealOnSale() {
+  const id = state.simWatchId;
+  if (!id) return;
+  const proceed = await confirmDialog({
+    title: "测试真实开售转换",
+    message: "会重新读取淘票票当前开售状态，并把该影片按“上一轮未开售”处理，运行真实的“未开售 → 已开售”转换逻辑。会真实发送一条带【测试】的通知，但不会修改监控状态。仅当影片当前已开售时可用。继续吗？",
+    confirmText: "开始测试",
+  });
+  if (!proceed) return;
+  const button = $("#simRealTest");
+  button.disabled = true;
+  button.textContent = "测试中…";
+  try {
+    const data = await api("/api/watches/test-onsale", {
+      method: "POST",
+      body: JSON.stringify({ id, send: true }),
+    });
+    $("#simIntro").textContent = data.summary || "测试完成";
+    $("#simDetails").textContent = (data.details || []).join("\n");
+    $("#simNote").textContent = data.note || "";
+    if (data.notification) {
+      $("#simBox").classList.remove("hidden");
+      $("#simBox").textContent = data.notification.markdown || data.notification.plain || "";
+      $("#simSend").classList.add("hidden");
+    } else {
+      $("#simBox").classList.add("hidden");
+      $("#simBox").textContent = "";
+    }
+    if (!data.testable) {
+      toast(data.summary || "当前无法进行真实开售测试", "bad");
+    } else if (data.sent) {
+      toast("真实开售测试通知已发送", "ok");
+    } else {
+      toast("检测到开售转换，但通知发送失败，请查看日志", "bad");
+    }
+  } catch (error) {
+    toast(error.message, "bad");
+  } finally {
+    button.disabled = false;
+    button.textContent = "测试真实开售";
   }
 }
 
@@ -1698,6 +1742,7 @@ $("#previewModal").addEventListener("click", (event) => {
 });
 $("#simClose").addEventListener("click", () => $("#simModal").classList.add("hidden"));
 $("#simSend").addEventListener("click", sendSimulatedNotification);
+$("#simRealTest").addEventListener("click", testRealOnSale);
 $("#simModal").addEventListener("click", (event) => {
   if (event.target.id === "simModal") $("#simModal").classList.add("hidden");
 });
